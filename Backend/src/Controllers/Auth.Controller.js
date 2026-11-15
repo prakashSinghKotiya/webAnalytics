@@ -75,7 +75,7 @@ export const loginwithGoogle = async (req, res, next) => {
       httpOnly: true,
       signed: true,
       maxAge: sessionExpiryTime,
-      sameSite: "none" ,
+      sameSite: "lax" ,
       secure: true,
     });
 

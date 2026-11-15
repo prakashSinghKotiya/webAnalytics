@@ -256,7 +256,7 @@ export const loginUser = async (req, res, next) => {
       httpOnly: true,
       signed: true,
       maxAge: sessionExpiryTime,
-      sameSite: "none",
+      sameSite: "lax",
       secure: true,
     });
 
@@ -264,7 +264,7 @@ export const loginUser = async (req, res, next) => {
     res.clearCookie(guestCookieName, {
       httpOnly: true,
       signed: true,
-      sameSite: "none",
+      sameSite: "lax",
       secure: true,
     });
 
@@ -581,14 +581,14 @@ export const logout = async (req, res) => {
     res.clearCookie("sid", {
       httpOnly: true,
       signed: true,
-      sameSite: "none",
+      sameSite: "lax",
       secure: true,
     });
     res.clearCookie(guestCookieName, {
       httpOnly: true,
       signed: true,
       secure: true,
-      sameSite: "none",
+      sameSite: "lax",
     });
     res.status(204).end();
   }
