@@ -26,7 +26,8 @@ CREATE INDEX "ContactMessage_createdAt_idx" ON "ContactMessage"("createdAt" DESC
 -- CreateIndex
 CREATE INDEX "ContactMessage_enquiryTopic_createdAt_idx" ON "ContactMessage"("enquiryTopic", "createdAt" DESC);
 
-
+DROP PROCEDURE IF EXISTS cleanup_expired_rows(integer);
+DROP PROCEDURE IF EXISTS cleanup_expired_rows();
 
 CREATE OR REPLACE FUNCTION cleanup_expired_rows(batch_size integer DEFAULT 10000)
 RETURNS bigint

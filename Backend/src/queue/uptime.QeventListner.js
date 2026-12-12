@@ -1,5 +1,6 @@
 import { EventEmitter } from "events";
 import { boss, uptimeBatchQueueName, uptimeQueueName } from "./uptime.queue.js";
+import { resetMonitorNextCheckOnFailure } from "../Services/uptimeScheduler.Service.js";
 
 /**
  * Normalizes an item or payload ensuring any BigInt or number IDs are converted to strings.
@@ -43,17 +44,34 @@ class UptimeQueueEvents extends EventEmitter {
             request?.data?.monitorIds ||
             (request?.data?.monitorId != null ? [request.data.monitorId] : []);
 
+          // Idempotent recovery: resets any monitors still holding a future dispatcher lease
+          // (handles expired jobs, worker crashes, or pg-boss handler timeouts).
+          const resetCount = await resetMonitorNextCheckOnFailure(rawIds, {
+            batchId: jobId,
+            state: state || "failed",
+            reason: failedReason,
+          });
+
+          if (state === "expired" || resetCount > 0) {
+            console.warn(
+              JSON.stringify({
+                event: "uptime.batch_recovery",
+                batchId: jobId,
+                state: state || "failed",
+                monitorCount: Array.isArray(rawIds) ? rawIds.length : 0,
+                resetCount,
+                reason: failedReason,
+              })
+            );
+          }
+
           if (Array.isArray(rawIds) && rawIds.length > 0) {
-            for (const mId of rawIds) {
-              this.emit("failed", {
-                jobId,
-                data: {
-                  ...request?.data,
-                  monitorId: mId?.toString(),
-                },
-                failedReason,
-              });
-            }
+            this.emit("failedBatch", {
+              jobId,
+              data: request?.data,
+              monitorIds: rawIds.map((mId) => mId?.toString()).filter(Boolean),
+              failedReason,
+            });
           } else {
             this.emit("failed", {
               jobId,
@@ -62,16 +80,16 @@ class UptimeQueueEvents extends EventEmitter {
             });
           }
         } else {
-          // Success: if response contains items array, emit one completed event per monitor
+          // Group batch items into a single internal batch event so the socket layer
+          // can group by room and avoid redundant DB/socket lookups per monitor.
           if (response?.items && Array.isArray(response.items)) {
-            for (const item of response.items) {
-              const sanitized = sanitizePayload(item, jobId);
-              this.emit("completed", {
-                jobId,
-                returnvalue: sanitized,
-                returnValue: sanitized,
-              });
-            }
+            const sanitizedItems = response.items.map((item) =>
+              sanitizePayload(item, jobId)
+            );
+            this.emit("completedBatch", {
+              jobId,
+              items: sanitizedItems,
+            });
           } else if (response) {
             // Single-item fallback (e.g. legacy individual check)
             const sanitized = sanitizePayload(response, jobId);

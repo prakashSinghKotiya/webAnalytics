@@ -7,6 +7,7 @@ import {
   createUptimeScheduler,
   updateUptimeScheduler,
   removeUptimeScheduler,
+  computeInitialNextCheckAt,
 } from "../Services/uptimeScheduler.Service.js";
 import { checkUrl } from "../Services/uptimeChecker.Service.js";
 import {
@@ -105,6 +106,7 @@ export const adminGetMonitorStats = async (req, res) => {
       activeMonitors,
       pausedMonitors,
       upMonitors,
+      degradedMonitors,
       downMonitors,
       pendingMonitors,
       distinctUsers,
@@ -119,6 +121,14 @@ export const adminGetMonitorStats = async (req, res) => {
           lastResult: {
             path: ["status"],
             equals: "UP",
+          },
+        },
+      }),
+      prisma.uptimeMonitor.count({
+        where: {
+          lastResult: {
+            path: ["status"],
+            equals: "DEGRADED",
           },
         },
       }),
@@ -170,6 +180,7 @@ export const adminGetMonitorStats = async (req, res) => {
         pausedMonitors,
         health: {
           up: upMonitors,
+          degraded: degradedMonitors,
           down: downMonitors,
           pending: pendingMonitors,
         },
@@ -319,6 +330,9 @@ export const adminGetMonitorDetails = async (req, res) => {
         include: {
           user: {
             select: { id: true, name: true, email: true, role: true, deleted: true, picture: true },
+          },
+          runner: {
+            select: { id: true, name: true, type: true, isActive: true, isDefault: true },
           },
         },
       }),
@@ -490,7 +504,10 @@ export const adminResumeMonitor = async (req, res) => {
     const previousStatus = monitor.status;
     const updated = await prisma.uptimeMonitor.update({
       where: { id: monitorId },
-      data: { status: "active" },
+      data: {
+        status: "active",
+        nextCheckAt: computeInitialNextCheckAt(fromPrismaInterval(monitor.interval)),
+      },
     });
 
     const ownerRoomId = monitor.userId ? `user:${monitor.userId}` : null;
@@ -818,13 +835,16 @@ export const adminBulkResumeMonitors = async (req, res) => {
       const ownerRoomId = monitor.userId ? `user:${monitor.userId}` : null;
       await prisma.uptimeMonitor.update({
         where: { id: monitor.id },
-        data: { status: "active" },
+        data: {
+          status: "active",
+          nextCheckAt: computeInitialNextCheckAt(fromPrismaInterval(monitor.interval)),
+        },
       });
 
       const formatted = formatAdminMonitor({ ...monitor, status: "active" });
 
       try {
-        await createUptimeScheduler(formatted, ownerRoomId);
+        await createUptimeScheduler(formatted, ownerRoomId, { immediate: false });
         resumedIds.push(monitor.id.toString());
 
         if (io && ownerRoomId) {
@@ -949,7 +969,7 @@ export const adminTriggerMonitorCheck = async (req, res) => {
       message: "Ad-hoc monitor check executed successfully",
       monitorId: monitor.id.toString(),
       result,
-      status: isUp ? "UP" : "DOWN",
+      status: result?.status || (isUp ? "UP" : "DOWN"),
       checkedAt,
       resultRecordId: savedResult.id.toString(),
     });
@@ -1044,6 +1064,7 @@ export const adminCreateMonitor = async (req, res) => {
         url: url.trim(),
         interval: toPrismaInterval(interval),
         status: "active",
+        nextCheckAt: computeInitialNextCheckAt(interval),
         userId: targetUserId,
         runnerId: assignedRunnerId,
       },
@@ -1432,7 +1453,7 @@ export const adminBulkUpdateInterval = async (req, res) => {
 
       if (mon.status === "active") {
         try {
-          await updateUptimeScheduler(formatted, ownerRoomId);
+          await updateUptimeScheduler(formatted, ownerRoomId, { immediate: false });
         } catch (err) {
           console.warn(`[adminBulkUpdateInterval] Scheduler error for ${mon.id}:`, err.message);
         }
@@ -1622,6 +1643,164 @@ export const validateHttpRunnerTarget = async (urlString) => {
   return { valid: true, url: parsed.href };
 };
 
+const ENV_VAR_NAME_REGEX = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const FORBIDDEN_SECRET_CONFIG_KEYS = [
+  "secret",
+  "secretAccessKey",
+  "accessKeyId",
+  "token",
+  "apiKey",
+  "password",
+];
+
+const sanitizeRunnerConfig = (runner) => {
+  const rawConfig = runner?.config && typeof runner.config === "object" ? runner.config : {};
+  const maskUrlCredentials = (url) => (typeof url === "string" ? url.replace(/:[^:@]+@/, ":***@") : null);
+
+  if (runner.type === "lambda") {
+    const secretEnvName = rawConfig.secretEnv || "UPTIME_LAMBDA_SECRET";
+    return {
+      batchSize: rawConfig.batchSize || null,
+      url: maskUrlCredentials(rawConfig.url),
+      secretEnv: rawConfig.secretEnv || "UPTIME_LAMBDA_SECRET",
+      hasSecretConfigured: Boolean(process.env[secretEnvName]),
+      region: rawConfig.region || null,
+      functionName: rawConfig.functionName || null,
+    };
+  }
+
+  if (runner.type === "http") {
+    const secretEnvName = rawConfig.secretEnv || "RUNNER_SECRET";
+    return {
+      batchSize: rawConfig.batchSize || null,
+      url: maskUrlCredentials(rawConfig.url),
+      secretEnv: rawConfig.secretEnv || "RUNNER_SECRET",
+      hasSecretConfigured: Boolean(process.env[secretEnvName]),
+    };
+  }
+
+  return {
+    batchSize: rawConfig.batchSize || null,
+    concurrency: rawConfig.concurrency || null,
+  };
+};
+
+const formatSafeRunner = (runner, defaultMonitorCount = 0) => {
+  const { _count, ...rest } = runner;
+  const monitorCount = _count?.monitors ?? 0;
+  return {
+    ...rest,
+    config: sanitizeRunnerConfig(runner),
+    monitorCount,
+    _count: { monitors: monitorCount },
+    totalMonitors: monitorCount + (runner.isDefault ? defaultMonitorCount : 0),
+  };
+};
+
+/**
+ * Validates and normalizes runner configuration per runner type, enforcing the
+ * zero-secrets DB policy and SSRF protection on remote URLs.
+ */
+const validateAndBuildRunnerConfig = async (type, rawConfig = {}) => {
+  const input = rawConfig && typeof rawConfig === "object" && !Array.isArray(rawConfig) ? rawConfig : {};
+
+  for (const key of FORBIDDEN_SECRET_CONFIG_KEYS) {
+    if (input[key] !== undefined && input[key] !== null && input[key] !== "") {
+      return {
+        valid: false,
+        error:
+          "Security violation: Raw credentials and secrets must live in environment variables only (e.g. UPTIME_LAMBDA_SECRET or RUNNER_SECRET), not in database config JSON.",
+      };
+    }
+  }
+
+  const cleanConfig = {};
+
+  if (input.batchSize !== undefined && input.batchSize !== null && input.batchSize !== "") {
+    const parsedBatchSize = Number(input.batchSize);
+    if (!Number.isInteger(parsedBatchSize) || parsedBatchSize < 10 || parsedBatchSize > 100) {
+      return {
+        valid: false,
+        error: "Invalid 'config.batchSize': must be an integer between 10 and 100",
+      };
+    }
+    cleanConfig.batchSize = parsedBatchSize;
+  }
+
+  if (type === "lambda") {
+    if (!input.url || typeof input.url !== "string" || !input.url.trim()) {
+      return {
+        valid: false,
+        error: "Lambda runner requires 'config.url' (the AWS Lambda Function URL)",
+      };
+    }
+
+    const validation = await validateHttpRunnerTarget(input.url.trim());
+    if (!validation.valid) {
+      return { valid: false, error: validation.error };
+    }
+    cleanConfig.url = validation.url;
+
+    const secretEnvName =
+      typeof input.secretEnv === "string" && input.secretEnv.trim()
+        ? input.secretEnv.trim()
+        : "UPTIME_LAMBDA_SECRET";
+
+    if (!ENV_VAR_NAME_REGEX.test(secretEnvName)) {
+      return {
+        valid: false,
+        error:
+          "Invalid 'config.secretEnv': must be a valid environment variable name (letters, digits, underscores)",
+      };
+    }
+    cleanConfig.secretEnv = secretEnvName;
+
+    if (typeof input.region === "string" && input.region.trim()) {
+      cleanConfig.region = input.region.trim();
+    }
+    if (typeof input.functionName === "string" && input.functionName.trim()) {
+      cleanConfig.functionName = input.functionName.trim();
+    }
+  } else if (type === "http") {
+    if (!input.url || typeof input.url !== "string" || !input.url.trim()) {
+      return { valid: false, error: "HTTP runner requires 'config.url'" };
+    }
+
+    const validation = await validateHttpRunnerTarget(input.url.trim());
+    if (!validation.valid) {
+      return { valid: false, error: validation.error };
+    }
+    cleanConfig.url = validation.url;
+
+    const secretEnvName =
+      typeof input.secretEnv === "string" && input.secretEnv.trim()
+        ? input.secretEnv.trim()
+        : "RUNNER_SECRET";
+
+    if (!ENV_VAR_NAME_REGEX.test(secretEnvName)) {
+      return {
+        valid: false,
+        error:
+          "Invalid 'config.secretEnv': must be a valid environment variable name (letters, digits, underscores)",
+      };
+    }
+    cleanConfig.secretEnv = secretEnvName;
+  } else if (type === "local") {
+    if (input.concurrency !== undefined && input.concurrency !== null && input.concurrency !== "") {
+      const parsedConc = Number(input.concurrency);
+      if (!Number.isInteger(parsedConc) || parsedConc < 1 || parsedConc > 100) {
+        return {
+          valid: false,
+          error: "Invalid 'config.concurrency': must be an integer between 1 and 100",
+        };
+      }
+      cleanConfig.concurrency = parsedConc;
+    }
+  }
+
+  return { valid: true, config: cleanConfig };
+};
+
 /**
  * GET /admin/runners
  * Fetches all registered uptime runners with monitor count and defaultMonitorCount.
@@ -1646,34 +1825,7 @@ export const adminGetRunners = async (req, res) => {
       }),
     ]);
 
-    // Mask secrets and credentials from config
-    const safeRunners = runners.map((r) => {
-      const { config, _count, ...rest } = r;
-      const rawConfig = config && typeof config === "object" ? config : {};
-      const safeConfig = {
-        batchSize: rawConfig.batchSize || null,
-        ...(r.type === "lambda"
-          ? {
-              region: rawConfig.region || null,
-              functionName: rawConfig.functionName || null,
-            }
-          : {}),
-        ...(r.type === "http"
-          ? {
-              url: rawConfig.url ? rawConfig.url.replace(/:[^:@]+@/, ":***@") : null,
-              secretEnv: rawConfig.secretEnv ? "***" : undefined,
-            }
-          : {}),
-      };
-
-      return {
-        ...rest,
-        config: safeConfig,
-        monitorCount: _count?.monitors || 0,
-        _count: { monitors: _count?.monitors || 0 },
-        totalMonitors: (_count?.monitors || 0) + (r.isDefault ? defaultMonitorCount : 0),
-      };
-    });
+    const safeRunners = runners.map((r) => formatSafeRunner(r, defaultMonitorCount));
 
     return res.status(200).json({
       success: true,
@@ -1710,49 +1862,19 @@ export const adminCreateRunner = async (req, res) => {
       });
     }
 
-    const cleanConfig = config && typeof config === "object" ? { ...config } : {};
-
-    // Secrets policy: Secrets must live in environment variables only, not in DB config JSON
-    if (cleanConfig.secret || cleanConfig.secretAccessKey || cleanConfig.accessKeyId) {
+    const configValidation = await validateAndBuildRunnerConfig(type, config);
+    if (!configValidation.valid) {
       return res.status(400).json({
         success: false,
-        error:
-          "Security violation: Raw credentials and secrets must live in environment variables only (e.g. AWS_UPTIME_KEY_ID or RUNNER_SECRET), not in database config JSON.",
+        error: configValidation.error,
       });
-    }
-
-    // Type-specific validations
-    if (type === "lambda") {
-      if (!cleanConfig.functionName || typeof cleanConfig.functionName !== "string" || !cleanConfig.functionName.trim()) {
-        return res.status(400).json({
-          success: false,
-          error: "Lambda runner requires 'config.functionName'",
-        });
-      }
-      cleanConfig.functionName = cleanConfig.functionName.trim();
-    } else if (type === "http") {
-      if (!cleanConfig.url || typeof cleanConfig.url !== "string" || !cleanConfig.url.trim()) {
-        return res.status(400).json({
-          success: false,
-          error: "HTTP runner requires 'config.url'",
-        });
-      }
-      const validation = await validateHttpRunnerTarget(cleanConfig.url.trim());
-      if (!validation.valid) {
-        return res.status(400).json({
-          success: false,
-          error: validation.error,
-        });
-      }
-      cleanConfig.url = validation.url;
-      cleanConfig.secretEnv = cleanConfig.secretEnv?.trim() || "RUNNER_SECRET";
     }
 
     const runner = await prisma.uptimeRunner.create({
       data: {
         name: trimmedName,
         type,
-        config: cleanConfig,
+        config: configValidation.config,
         isActive: true, // Created active and available for assignment
         isDefault: false,
       },
@@ -1765,15 +1887,7 @@ export const adminCreateRunner = async (req, res) => {
     return res.status(201).json({
       success: true,
       message: "Runner created successfully",
-      runner: {
-        id: runner.id,
-        name: runner.name,
-        type: runner.type,
-        isActive: runner.isActive,
-        isDefault: runner.isDefault,
-        createdAt: runner.createdAt,
-        updatedAt: runner.updatedAt,
-      },
+      runner: formatSafeRunner(runner),
     });
   } catch (error) {
     if (error.code === "P2002") {
@@ -1786,6 +1900,99 @@ export const adminCreateRunner = async (req, res) => {
     return res.status(500).json({
       success: false,
       error: "Internal server error while creating runner",
+    });
+  }
+};
+
+/**
+ * PUT / PATCH /admin/runners/:id
+ * Updates a runner's display name and/or configuration (e.g. Lambda Function URL, secretEnv, region, batchSize).
+ */
+export const adminUpdateRunner = async (req, res) => {
+  try {
+    const runnerId = parseInt(req.params.id, 10);
+    if (Number.isNaN(runnerId)) {
+      return res.status(400).json({ success: false, error: "Invalid runner ID" });
+    }
+
+    const existing = await prisma.uptimeRunner.findUnique({
+      where: { id: runnerId },
+      include: {
+        _count: {
+          select: { monitors: true },
+        },
+      },
+    });
+
+    if (!existing) {
+      return res.status(404).json({ success: false, error: "Runner not found" });
+    }
+
+    const { name, config } = req.body || {};
+    const updates = {};
+
+    if (name !== undefined) {
+      if (typeof name !== "string" || !name.trim()) {
+        return res.status(400).json({ success: false, error: "Runner name cannot be empty" });
+      }
+      updates.name = name.trim();
+    }
+
+    if (config !== undefined) {
+      if (!config || typeof config !== "object" || Array.isArray(config)) {
+        return res.status(400).json({ success: false, error: "Runner config must be an object" });
+      }
+      const existingConfig =
+        existing.config && typeof existing.config === "object" ? existing.config : {};
+      const mergedConfig = { ...existingConfig, ...config };
+      const configValidation = await validateAndBuildRunnerConfig(existing.type, mergedConfig);
+      if (!configValidation.valid) {
+        return res.status(400).json({
+          success: false,
+          error: configValidation.error,
+        });
+      }
+      updates.config = configValidation.config;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ success: false, error: "No valid fields to update provided" });
+    }
+
+    const updated = await prisma.uptimeRunner.update({
+      where: { id: runnerId },
+      data: updates,
+      include: {
+        _count: {
+          select: { monitors: true },
+        },
+      },
+    });
+
+    clearRunnerCache();
+
+    console.log(
+      `[AUDIT] Runner #${runnerId} ('${updated.name}', ${updated.type}) updated by ${
+        req.user?.email || "Admin"
+      }`
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: `Runner '${updated.name}' updated successfully`,
+      runner: formatSafeRunner(updated),
+    });
+  } catch (error) {
+    if (error.code === "P2002") {
+      return res.status(409).json({
+        success: false,
+        error: "A runner with this name already exists",
+      });
+    }
+    console.error("[adminUpdateRunner] Error:", error);
+    return res.status(500).json({
+      success: false,
+      error: "Internal server error while updating runner",
     });
   }
 };

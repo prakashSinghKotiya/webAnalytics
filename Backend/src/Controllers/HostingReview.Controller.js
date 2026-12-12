@@ -3,13 +3,24 @@ import { Prisma } from '@prisma/client';
 
 import { computeProviderStats, listProviders, MIN_CHECKS } from '../Services/Hostingreview.Service.js';
 import { prisma } from '../config/db.prismaSQL.js';
+import { safelyDeleteLocalImage } from '../Middleware/upload.Mw.js';
+import { triggerPrerender } from '../Services/prerenderTrigger.Service.js';
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
 
-const slugify = (s) =>
-  s.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 200);
+export const RESERVED_REVIEW_SLUGS = Object.freeze(
+  new Set(['admin', 'api', 'providers', 'all', 'create', 'refresh-stats', 'publish', 'comments', 'bulk'])
+);
+
+const slugify = (s) => {
+  const base = s.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 200);
+  if (RESERVED_REVIEW_SLUGS.has(base) || base === 'admin') {
+    return `${base}-review`;
+  }
+  return base;
+};
 
 const sendError = (res, status, message, details) =>
   res.status(status).json({ success: false, message, ...(details ? { details } : {}) });
@@ -101,6 +112,7 @@ const editorial = z.object({
   pros:        z.array(z.string().trim().min(1).max(300)).max(15),
   cons:        z.array(z.string().trim().min(1).max(300)).max(15),
   extra:       z.record(z.string(), z.unknown()),
+  image:       z.string().trim().nullable().optional(),
 });
 
 /**
@@ -116,6 +128,7 @@ const createSchema = z.object({
   pros:         z.array(z.string().trim().min(1).max(300)).max(15).optional(),
   cons:         z.array(z.string().trim().min(1).max(300)).max(15).optional(),
   extra:        z.record(z.string(), z.unknown()).optional(),
+  image:        z.string().trim().nullable().optional(),
 });
 
 /**
@@ -123,6 +136,72 @@ const createSchema = z.object({
  * so the client cannot inject providerKey, stats, adminId, etc.
  */
 const updateSchema = editorial.partial().strict();
+
+/**
+ * Normalizes request body fields when received via multipart/form-data or application/json.
+ * In multipart/form-data, numbers, JSON arrays, and JSON objects arrive as string values.
+ */
+function normalizeReviewRequestBody(req) {
+  const body = { ...(req.body || {}) };
+
+  // Parse rating if passed as string
+  if (typeof body.rating === 'string' && body.rating.trim() !== '') {
+    const num = Number(body.rating);
+    if (!Number.isNaN(num)) {
+      body.rating = num;
+    }
+  }
+
+  // Parse pros array from JSON string if needed
+  if (typeof body.pros === 'string') {
+    try {
+      body.pros = JSON.parse(body.pros);
+    } catch {
+      body.pros = body.pros.split('\n').map((s) => s.trim()).filter(Boolean);
+    }
+  }
+
+  // Parse cons array from JSON string if needed
+  if (typeof body.cons === 'string') {
+    try {
+      body.cons = JSON.parse(body.cons);
+    } catch {
+      body.cons = body.cons.split('\n').map((s) => s.trim()).filter(Boolean);
+    }
+  }
+
+  // Parse extra object from JSON string if needed
+  if (typeof body.extra === 'string') {
+    try {
+      body.extra = JSON.parse(body.extra);
+    } catch {
+      body.extra = {};
+    }
+  }
+
+  // If a file was uploaded, attach relative image path
+  if (req.file) {
+    const imagePath = `/uploads/images/hosting-reviews/${req.file.filename}`;
+    body.image = imagePath;
+    if (body.extra && typeof body.extra === 'object' && body.extra !== null) {
+      body.extra.logoUrl = imagePath;
+    }
+  }
+
+  // If a reviewer avatar file was uploaded, attach relative path to extra.expert.avatarUrl
+  if (req.reviewerFile) {
+    const reviewerPath = `/uploads/images/reviewers/${req.reviewerFile.filename}`;
+    if (!body.extra || typeof body.extra !== 'object') {
+      body.extra = {};
+    }
+    if (!body.extra.expert || typeof body.extra.expert !== 'object') {
+      body.extra.expert = {};
+    }
+    body.extra.expert.avatarUrl = reviewerPath;
+  }
+
+  return body;
+}
 
 const validate = (schema, body, res) => {
   const parsed = schema.safeParse(body);
@@ -285,6 +364,7 @@ export const getAllReviewsAdmin = wrap(async (req, res) => {
         slug: true,
         title: true,
         rating: true,
+        image: true,
         isPublished: true,
         publishedAt: true,
         statsUpdatedAt: true,
@@ -316,16 +396,31 @@ export const getReviewByIdAdmin = wrap(async (req, res) => {
  * POST /review/admin/create
  * Admin writes the editorial content; backend auto-computes and attaches stats.
  *
+ * Accepts multipart/form-data or application/json.
+ * If an image file is uploaded, saves it to /uploads/images/hosting-reviews/
+ * and stores its relative URL in `image`.
+ *
  * Requires providerKey (the normalised key from the providers list).
  * Rejects if the provider has fewer than MIN_CHECKS results.
  */
 export const createReview = wrap(async (req, res) => {
-  const body = validate(createSchema, req.body, res);
-  if (!body) return;
+  const normalizedBody = normalizeReviewRequestBody(req);
+  const body = validate(createSchema, normalizedBody, res);
+  if (!body) {
+    if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+    if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+    return;
+  }
 
   const stats = await computeProviderStats(body.providerKey);
-  if (!stats) return sendError(res, 404, 'No monitors found for this provider');
+  if (!stats) {
+    if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+    if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+    return sendError(res, 404, 'No monitors found for this provider');
+  }
   if (!stats.meetsMinimumData) {
+    if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+    if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
     return sendError(
       res, 422,
       `Not enough monitoring data yet (${stats.checks.total}/${MIN_CHECKS} checks required)`,
@@ -335,46 +430,150 @@ export const createReview = wrap(async (req, res) => {
   // req.user.id is an integer set by checkAuth from session.user (Prisma User model).
   const adminId      = req.user.id;
   const providerName = body.providerName ?? stats.provider.name;
+  const candidateSlug = slugify(`${providerName}-review`);
+  if (candidateSlug === 'admin') {
+    if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+    if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+    return sendError(res, 400, 'Cannot use reserved name for review slug');
+  }
 
-  const review = await prisma.hostingReview.create({
-    data: {
-      providerKey:    stats.provider.key,
-      providerName,
-      slug:           slugify(`${providerName}-review`),
-      title:          body.title,
-      reviewText:     body.reviewText,
-      rating:         body.rating    ?? null,
-      pros:           body.pros      ?? [],
-      cons:           body.cons      ?? [],
-      extra:          body.extra     ?? {},   // Prisma Json field rejects undefined
-      stats,
-      statsUpdatedAt: new Date(),
-      adminId,
-    },
-  });
+  const image = body.image || (body.extra && typeof body.extra === 'object' && body.extra.logoUrl) || null;
 
-  res.status(201).json({ success: true, data: review });
+  try {
+    const review = await prisma.hostingReview.create({
+      data: {
+        providerKey:    stats.provider.key,
+        providerName,
+        slug:           candidateSlug,
+        title:          body.title,
+        reviewText:     body.reviewText,
+        rating:         body.rating    ?? null,
+        pros:           body.pros      ?? [],
+        cons:           body.cons      ?? [],
+        extra:          body.extra     ?? {},   // Prisma Json field rejects undefined
+        image,
+        stats,
+        statsUpdatedAt: new Date(),
+        adminId,
+      },
+    });
+
+    res.status(201).json({ success: true, data: review });
+    if (review.isPublished) {
+      triggerPrerender(review.slug, 'publish');
+    }
+  } catch (err) {
+    if (req.file) {
+      await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+    }
+    if (req.reviewerFile) {
+      await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+    }
+    throw err;
+  }
 });
 
 /**
  * PUT /review/admin/:id
  * Update editorial fields only. Stats are never updated here — use refresh-stats.
- * updateSchema.strict() prevents injecting providerKey, stats, adminId, etc.
+ * Accepts multipart/form-data (with optional new image file) or application/json.
+ * If a new image is uploaded, replaces existing image and deletes the old local image
+ * only AFTER successful DB update.
  */
 export const updateReview = wrap(async (req, res) => {
   const id = parseId(req.params.id);
-  if (!id) return sendError(res, 400, 'Invalid id');
+  if (!id) {
+    if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+    if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+    return sendError(res, 400, 'Invalid id');
+  }
 
-  const body = validate(updateSchema, req.body, res);
-  if (!body) return;
-  if (!Object.keys(body).length) return sendError(res, 400, 'Nothing to update');
+  const existing = await prisma.hostingReview.findUnique({ where: { id } });
+  if (!existing) {
+    if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+    if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+    return sendError(res, 404, 'Review not found');
+  }
+
+  const normalizedBody = normalizeReviewRequestBody(req);
+  const body = validate(updateSchema, normalizedBody, res);
+  if (!body) {
+    if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+    if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+    return;
+  }
+
+  if (!Object.keys(body).length && !req.file && !req.reviewerFile) {
+    return sendError(res, 400, 'Nothing to update');
+  }
 
   const data = { ...body };
-  // Regenerate slug if the display name changed.
-  if (body.providerName) data.slug = slugify(`${body.providerName}-review`);
 
-  const review = await prisma.hostingReview.update({ where: { id }, data });
+  if (req.file) {
+    const newImagePath = `/uploads/images/hosting-reviews/${req.file.filename}`;
+    data.image = newImagePath;
+    const currentExtra = (typeof data.extra === 'object' && data.extra !== null)
+      ? data.extra
+      : (typeof existing.extra === 'object' && existing.extra !== null ? { ...existing.extra } : {});
+    currentExtra.logoUrl = newImagePath;
+    data.extra = currentExtra;
+  }
+
+  if (req.reviewerFile) {
+    const newReviewerPath = `/uploads/images/reviewers/${req.reviewerFile.filename}`;
+    const currentExtra = (typeof data.extra === 'object' && data.extra !== null)
+      ? data.extra
+      : (typeof existing.extra === 'object' && existing.extra !== null ? { ...existing.extra } : {});
+    const currentExpert = (typeof currentExtra.expert === 'object' && currentExtra.expert !== null)
+      ? { ...currentExtra.expert }
+      : {};
+    currentExpert.avatarUrl = newReviewerPath;
+    currentExtra.expert = currentExpert;
+    data.extra = currentExtra;
+  }
+
+  // Regenerate slug if the display name changed.
+  if (body.providerName) {
+    const candidateSlug = slugify(`${body.providerName}-review`);
+    if (candidateSlug === 'admin') {
+      if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+      if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+      return sendError(res, 400, 'Cannot use reserved name for review slug');
+    }
+    data.slug = candidateSlug;
+  }
+
+  let review;
+  try {
+    review = await prisma.hostingReview.update({ where: { id }, data });
+  } catch (err) {
+    // If DB update failed, delete the newly uploaded file and preserve the old image
+    if (req.file) {
+      await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+    }
+    if (req.reviewerFile) {
+      await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+    }
+    throw err;
+  }
+
+  // If DB update succeeded and a new image was uploaded, safely delete previous local image
+  const previousLocalImage = existing.image || (existing.extra && typeof existing.extra === 'object' && existing.extra.logoUrl);
+  if (req.file && previousLocalImage && previousLocalImage !== data.image) {
+    await safelyDeleteLocalImage(previousLocalImage);
+  }
+
+  // If DB update succeeded and a new reviewer image was uploaded, safely delete previous local reviewer avatar
+  const previousReviewerImage = existing.extra?.expert?.avatarUrl;
+  if (req.reviewerFile && previousReviewerImage && previousReviewerImage !== data.extra?.expert?.avatarUrl) {
+    await safelyDeleteLocalImage(previousReviewerImage);
+  }
+
   res.json({ success: true, data: review });
+  if (review.isPublished) {
+    const oldSlug = existing.slug && existing.slug !== review.slug ? existing.slug : undefined;
+    triggerPrerender(review.slug, 'update', { oldSlug });
+  }
 });
 
 /**
@@ -404,6 +603,9 @@ export const refreshReviewStats = wrap(async (req, res) => {
 
   statsCache.delete(existing.providerKey);
   res.json({ success: true, data: review });
+  if (review.isPublished) {
+    triggerPrerender(review.slug, 'update');
+  }
 });
 
 /**
@@ -440,17 +642,37 @@ export const setPublished = wrap(async (req, res) => {
 
   const review = await prisma.hostingReview.update({ where: { id }, data });
   res.json({ success: true, data: review });
+  triggerPrerender(review.slug, parsed.data.published ? 'publish' : 'unpublish');
 });
 
 /**
  * DELETE /review/admin/:id
- * Permanently removes a review.
+ * Permanently removes a review and cleans up its local image file if present.
  */
 export const deleteReview = wrap(async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return sendError(res, 400, 'Invalid id');
+
+  const existing = await prisma.hostingReview.findUnique({
+    where: { id },
+    select: { id: true, slug: true, isPublished: true, image: true, extra: true },
+  });
+  if (!existing) return sendError(res, 404, 'Review not found');
+
   await prisma.hostingReview.delete({ where: { id } });
+
+  // Clean up local images if any
+  if (existing.image) {
+    await safelyDeleteLocalImage(existing.image);
+  }
+  if (existing.extra?.expert?.avatarUrl) {
+    await safelyDeleteLocalImage(existing.extra.expert.avatarUrl);
+  }
+
   res.json({ success: true, message: 'Review deleted' });
+  if (existing.isPublished && existing.slug) {
+    triggerPrerender(existing.slug, 'delete');
+  }
 });
 
 /* ------------------------------------------------------------------ */
@@ -504,6 +726,7 @@ export const getAllReviews = wrap(async (req, res) => {
         providerName: true,
         title: true,
         rating: true,
+        image: true,
         publishedAt: true,
         stats: true,
         extra: true,

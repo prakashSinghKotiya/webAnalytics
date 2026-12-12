@@ -5,6 +5,10 @@ import https from "node:https";
 import { BlockList, isIP } from "node:net";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
+import {
+  getUptimeCheckTimeoutMs,
+  getUptimeDegradedThresholdMs,
+} from "../config/uptime.config.js";
 
 /* -------------------------------------------------------------------------- */
 /*  Constants                                                                 */
@@ -15,6 +19,32 @@ export const STATUS = Object.freeze({
   DOWN: "DOWN",
   DEGRADED: "DEGRADED",
 });
+
+// Transport, DNS, TLS, and timeout reasons that indicate the target could not be reached.
+export const REACHABILITY_FAILURE_REASONS = Object.freeze(
+  new Set([
+    "DNS_ERROR",
+    "TIMEOUT",
+    "CONNECTION_TIMEOUT",
+    "CONNECTION_REFUSED",
+    "CONNECTION_RESET",
+    "HOST_UNREACHABLE",
+    "NETWORK_ERROR",
+    "SSL_ERROR",
+    "INVALID_RESPONSE",
+    "INVALID_URL",
+    "BLOCKED_TARGET",
+    "INTERNAL_ERROR",
+    "CHECK_ERROR",
+    "ERROR",
+    "KEYWORD_MISMATCH",
+  ])
+);
+
+// Failures that indicate an internal/config/runner issue rather than a live site outage.
+export const NON_ALERTABLE_FAILURE_REASONS = Object.freeze(
+  new Set(["ABORTED", "BLOCKED_TARGET", "INVALID_URL", "INTERNAL_ERROR", "RUNNER_MISSING"])
+);
 
 const DEFAULTS = Object.freeze({
   timeout: 10_000, // hard deadline for ONE attempt
@@ -31,11 +61,16 @@ const DEFAULTS = Object.freeze({
 // Pass `null` for a header in options.headers to remove a default.
 const DEFAULT_HEADERS = Object.freeze({
   "user-agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   accept:
     "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
   "accept-language": "en-US,en;q=0.9",
   "cache-control": "no-cache",
+  "sec-fetch-dest": "document",
+  "sec-fetch-mode": "navigate",
+  "sec-fetch-site": "none",
+  "sec-fetch-user": "?1",
+  "upgrade-insecure-requests": "1",
 });
 
 // Failures worth re-checking before declaring the target DOWN.
@@ -187,6 +222,8 @@ const blockedError = (hostname) =>
  * Custom DNS lookup used by the socket. Validating the address HERE (not
  * before the request) closes the DNS-rebinding window, and gives us an
  * accurate DNS timing.
+ * Supports an optional per-batch `dnsCache` Map so shared hostnames within one
+ * batch coalesce into a single lookup while keeping SSRF validation intact.
  */
 const createLookup = (config, timing) => (hostname, options, callback) => {
   if (typeof options === "function") {
@@ -197,29 +234,118 @@ const createLookup = (config, timing) => (hostname, options, callback) => {
   }
 
   const started = performance.now();
+  const useCache =
+    config.dnsCache instanceof Map && !config.bypassDnsCache;
+  const cacheKey = useCache
+    ? `${hostname}|${options.family ?? 0}|${Boolean(options.all)}`
+    : null;
 
-  dns.lookup(hostname, options, (err, address, family) => {
+  const performLookup = () =>
+    new Promise((resolveLookup) => {
+      dns.lookup(hostname, options, (err, address, family) => {
+        if (err) return resolveLookup({ err });
+
+        if (options.all) {
+          const allowed = config.allowPrivateNetworks
+            ? address
+            : address.filter((a) => !isBlockedIp(a.address));
+          if (allowed.length === 0) {
+            return resolveLookup({ err: blockedError(hostname) });
+          }
+          return resolveLookup({ all: true, address: allowed });
+        }
+
+        if (!config.allowPrivateNetworks && isBlockedIp(address)) {
+          return resolveLookup({ err: blockedError(hostname) });
+        }
+        return resolveLookup({ all: false, address, family });
+      });
+    });
+
+  let lookupPromise;
+  if (useCache) {
+    lookupPromise = config.dnsCache.get(cacheKey);
+    if (!lookupPromise) {
+      lookupPromise = performLookup().then((res) => {
+        // Never retain failed or SSRF-blocked DNS results in the batch cache
+        if (res.err) {
+          config.dnsCache.delete(cacheKey);
+        }
+        return res;
+      });
+      config.dnsCache.set(cacheKey, lookupPromise);
+    }
+  } else {
+    lookupPromise = performLookup();
+  }
+
+  lookupPromise.then((res) => {
     const ended = performance.now();
-    timing.dnsMs ??= ended - started;
     timing.dnsEnd = ended;
 
-    if (err) return callback(err);
-
-    if (options.all) {
-      const allowed = config.allowPrivateNetworks
-        ? address
-        : address.filter((a) => !isBlockedIp(a.address));
-      if (allowed.length === 0) return callback(blockedError(hostname));
-      timing.address ??= normalizeIp(allowed[0].address);
-      return callback(null, allowed);
+    if (res.err) return callback(res.err);
+    timing.dnsMs ??= ended - started;
+    if (res.all) {
+      timing.address ??= normalizeIp(res.address[0].address);
+      return callback(null, res.address);
     }
-
-    if (!config.allowPrivateNetworks && isBlockedIp(address)) {
-      return callback(blockedError(hostname));
-    }
-    timing.address ??= normalizeIp(address);
-    return callback(null, address, family);
+    timing.address ??= normalizeIp(res.address);
+    return callback(null, res.address, res.family);
   });
+};
+
+const PRESERVED_HTTP_REASONS = new Set(["WAF_CHALLENGE", "HIGH_RESPONSE_TIME"]);
+
+/**
+ * Classifies HTTP status codes into granular diagnostic reasons when DNS and TTFB succeeded.
+ */
+export const classifyHttpErrorReason = (statusCode, existingReason = null) => {
+  const normalizedExisting =
+    typeof existingReason === "string" && existingReason.trim()
+      ? existingReason.trim().toUpperCase()
+      : null;
+  if (normalizedExisting && PRESERVED_HTTP_REASONS.has(normalizedExisting)) {
+    return normalizedExisting;
+  }
+  if (statusCode === 429) return "RATE_LIMITED";
+  if (statusCode === 401 || statusCode === 403) return "ACCESS_RESTRICTED";
+  if (statusCode === 404 || statusCode === 410) return "HTTP_NOT_FOUND";
+  if (statusCode >= 500) return "SERVER_ERROR";
+  return "HTTP_ERROR";
+};
+
+/**
+ * Detects CDN / WAF bot challenges (Cloudflare, AWS WAF/CloudFront, Akamai, Sucuri, Imperva, etc.)
+ * from response headers alone (zero body allocation).
+ */
+export const detectWafChallenge = (statusCode, headers = {}) => {
+  if (![403, 429, 503].includes(statusCode) || !headers || typeof headers !== "object") {
+    return false;
+  }
+
+  const server = String(headers["server"] || "").toLowerCase();
+  const cfMitigated = String(headers["cf-mitigated"] || "").toLowerCase();
+  const hasCfRay = Boolean(headers["cf-ray"]);
+
+  if (cfMitigated === "challenge" || (hasCfRay && server.includes("cloudflare"))) {
+    return true;
+  }
+  if (headers["x-amzn-waf-action"] || (statusCode === 403 && (server.includes("cloudfront") || server.includes("awselb")))) {
+    return true;
+  }
+  if (headers["x-sucuri-id"] || headers["x-sucuri-block"] || headers["x-wordfence-blocked"]) {
+    return true;
+  }
+  if (headers["akamai-grn"] || server.includes("akamaighost")) {
+    return true;
+  }
+  if (headers["x-iinfo"] || String(headers["x-cdn"] || "").toLowerCase().includes("imperva")) {
+    return true;
+  }
+  if (server.includes("ddos-guard")) {
+    return true;
+  }
+  return false;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -254,10 +380,15 @@ const attemptCheck = (url, config) =>
       clearTimeout(timer);
       config.signal?.removeEventListener("abort", onAbort);
 
+      const hasCompletedResponse =
+        result.status !== STATUS.DOWN || result.reason === "KEYWORD_MISMATCH";
+
       resolve({
         ...EMPTY_OUTCOME,
         ...result,
-        responseTime: round(performance.now() - startedAt),
+        responseTime: hasCompletedResponse
+          ? round(performance.now() - startedAt)
+          : null,
         ttfb: round(timing.ttfbMs),
         DNSTime: round(timing.dnsMs),
         tcpConnectTime: round(timing.tcpMs),
@@ -278,16 +409,16 @@ const attemptCheck = (url, config) =>
         error: String(getErrorCode(error)),
       });
 
-    const classify = (statusCode, elapsedMs, body) => {
+    const classify = (statusCode, elapsedMs, body, headers) => {
       const accepted = config.acceptedStatusCodes.has(statusCode);
 
-      if (!accepted) {
-        if (statusCode >= 500) {
-          return { status: STATUS.DOWN, reason: "SERVER_ERROR", httpStatus: statusCode };
-        }
-        if (statusCode >= 400 || statusCode < 200) {
-          return { status: STATUS.DOWN, reason: "HTTP_ERROR", httpStatus: statusCode };
-        }
+      if (!accepted && (statusCode >= 400 || statusCode < 200)) {
+        // DNS succeeded, TCP/TLS connected, TTFB arrived, and HTTP response completed within timeout.
+        // The host is reachable -> classify as DEGRADED rather than DOWN.
+        const reason = detectWafChallenge(statusCode, headers)
+          ? "WAF_CHALLENGE"
+          : classifyHttpErrorReason(statusCode);
+        return { status: STATUS.DEGRADED, reason, httpStatus: statusCode };
       }
 
       if (config.keyword !== null && body !== null) {
@@ -353,7 +484,8 @@ const attemptCheck = (url, config) =>
             classify(
               statusCode,
               performance.now() - startedAt,
-              wantBody ? Buffer.concat(chunks).toString("utf8") : null
+              wantBody ? Buffer.concat(chunks).toString("utf8") : null,
+              res.headers
             );
 
           res.on("data", (chunk) => {
@@ -422,12 +554,14 @@ const normalizeOptions = (options = {}) => {
       ? options.keyword
       : null;
   const requestedMethod = String(options.method ?? "").toUpperCase();
+  const defaultTimeoutMs = getUptimeCheckTimeoutMs();
+  const defaultDegradedThresholdMs = getUptimeDegradedThresholdMs();
 
   return {
-    timeout: toBoundedInt(options.timeout, DEFAULTS.timeout, 1_000, 60_000),
+    timeout: toBoundedInt(options.timeout, defaultTimeoutMs, 1_000, 60_000),
     degradedThreshold: toBoundedInt(
       options.degradedThreshold,
-      DEFAULTS.degradedThreshold,
+      defaultDegradedThresholdMs,
       1,
       600_000
     ),
@@ -460,16 +594,177 @@ const normalizeOptions = (options = {}) => {
     invertKeyword: Boolean(options.invertKeyword), // true => keyword must be ABSENT
     headers: normalizeHeaders(options.headers),
     signal: options.signal instanceof AbortSignal ? options.signal : null,
+    dnsCache: options.dnsCache instanceof Map ? options.dnsCache : null,
+    bypassDnsCache: Boolean(options.bypassDnsCache),
   };
 };
 
 const isRetryable = (outcome) =>
-  outcome.status === STATUS.DOWN &&
-  (RETRYABLE_REASONS.has(outcome.reason) ||
-    (outcome.reason === "SERVER_ERROR" &&
-      RETRYABLE_HTTP_STATUS.has(outcome.httpStatus)));
+  (outcome.status === STATUS.DOWN && RETRYABLE_REASONS.has(outcome.reason)) ||
+  (outcome.status === STATUS.DEGRADED &&
+    outcome.reason === "SERVER_ERROR" &&
+    RETRYABLE_HTTP_STATUS.has(outcome.httpStatus));
 
-const buildResult = ({ checkingFor, outcome }) => ({
+const toFiniteNonNegative = (val) => {
+  if (val === null || val === undefined || val === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+};
+
+/**
+ * Central reachability evaluator shared across local, Lambda, and HTTP runners.
+ * Guarantees that a target is declared DOWN only when DNS, TCP/TLS, TTFB, or overall
+ * transport response fails. Any target that resolves DNS and returns TTFB/HTTP response
+ * within timeout with an error HTTP status code (403, 404, 500, 503, etc.) is normalized
+ * to DEGRADED rather than DOWN.
+ *
+ * @param {object|null|undefined} rawResult
+ * @param {{ isMissingFromRunner?: boolean, acceptedStatusCodes?: Set<number> }} [options]
+ * @returns {{
+ *   normalizedResult: object,
+ *   parsedHttpStatus: number|null,
+ *   isDown: boolean,
+ *   isDegraded: boolean,
+ *   isUp: boolean,
+ *   hasReachabilityFailure: boolean,
+ * }}
+ */
+export const evaluateMonitorResult = (rawResult, options = {}) => {
+  if (!rawResult || typeof rawResult !== "object") {
+    return {
+      normalizedResult: {
+        status: STATUS.DOWN,
+        reason: "ERROR",
+        error: "Missing or invalid check result",
+      },
+      parsedHttpStatus: null,
+      isDown: true,
+      isDegraded: false,
+      isUp: false,
+      hasReachabilityFailure: true,
+    };
+  }
+
+  const rawStatus =
+    typeof rawResult.status === "string"
+      ? rawResult.status.trim().toUpperCase()
+      : null;
+  const rawReason =
+    typeof rawResult.reason === "string" && rawResult.reason.trim()
+      ? rawResult.reason.trim().toUpperCase()
+      : null;
+
+  const rawHttpStatus = rawResult.httpStatus;
+  const parsedHttpStatus =
+    rawHttpStatus !== null &&
+    rawHttpStatus !== undefined &&
+    rawHttpStatus !== "" &&
+    Number.isInteger(Number(rawHttpStatus))
+      ? Number(rawHttpStatus)
+      : null;
+
+  const dnsTime = toFiniteNonNegative(rawResult.DNSTime);
+  const ttfb = toFiniteNonNegative(rawResult.ttfb);
+  const responseTime = toFiniteNonNegative(
+    rawResult.responseTime ?? rawResult.TotalresponseTime
+  );
+  const dnsAddress =
+    typeof rawResult.dnsAddress === "string" && rawResult.dnsAddress.trim()
+      ? rawResult.dnsAddress.trim()
+      : null;
+
+  const hasDnsField = "DNSTime" in rawResult;
+  const hasTtfbField = "ttfb" in rawResult;
+  const hasResponseTimeField =
+    "responseTime" in rawResult || "TotalresponseTime" in rawResult;
+
+  const hasFailureReason = Boolean(
+    rawReason && REACHABILITY_FAILURE_REASONS.has(rawReason)
+  );
+  const hasDnsFailure =
+    rawReason === "DNS_ERROR" ||
+    (hasDnsField && dnsTime === null) ||
+    ("dnsAddress" in rawResult &&
+      !dnsAddress &&
+      parsedHttpStatus === null &&
+      ttfb === null);
+  const hasTtfbFailure = hasTtfbField && ttfb === null;
+  const hasResponseFailure =
+    rawReason === "TIMEOUT" ||
+    rawReason === "CONNECTION_TIMEOUT" ||
+    (hasResponseTimeField && responseTime === null);
+  const hasUnattributedDown =
+    rawStatus === STATUS.DOWN && parsedHttpStatus === null;
+  const hasEmptyUnverifiedPayload =
+    !rawStatus && parsedHttpStatus === null && ttfb === null;
+
+  const hasReachabilityFailure = Boolean(
+    options.isMissingFromRunner ||
+      hasFailureReason ||
+      hasDnsFailure ||
+      hasTtfbFailure ||
+      hasResponseFailure ||
+      hasUnattributedDown ||
+      hasEmptyUnverifiedPayload
+  );
+
+  const isErrorHttpStatus =
+    parsedHttpStatus !== null &&
+    (parsedHttpStatus >= 400 || parsedHttpStatus < 200);
+
+  const acceptedSet =
+    options.acceptedStatusCodes instanceof Set ? options.acceptedStatusCodes : null;
+  const isExplicitlyAccepted =
+    parsedHttpStatus !== null && Boolean(acceptedSet?.has(parsedHttpStatus));
+
+  let effectiveStatus;
+  let effectiveReason = rawReason;
+
+  if (hasReachabilityFailure) {
+    effectiveStatus = STATUS.DOWN;
+    if (!effectiveReason) {
+      if (hasDnsFailure) effectiveReason = "DNS_ERROR";
+      else if (hasTtfbFailure) effectiveReason = "TTFB_TIMEOUT";
+      else if (hasResponseFailure) effectiveReason = "TIMEOUT";
+      else effectiveReason = "NETWORK_ERROR";
+    }
+  } else if (isErrorHttpStatus && !isExplicitlyAccepted && rawStatus !== STATUS.UP) {
+    effectiveStatus = STATUS.DEGRADED;
+    effectiveReason = classifyHttpErrorReason(parsedHttpStatus, rawReason);
+  } else if (rawStatus === STATUS.DEGRADED) {
+    effectiveStatus = STATUS.DEGRADED;
+    effectiveReason = effectiveReason || "HIGH_RESPONSE_TIME";
+  } else if (rawStatus === STATUS.DOWN) {
+    effectiveStatus = STATUS.DEGRADED;
+    effectiveReason =
+      parsedHttpStatus !== null
+        ? classifyHttpErrorReason(parsedHttpStatus, rawReason)
+        : effectiveReason || "DEGRADED";
+  } else {
+    effectiveStatus = STATUS.UP;
+    effectiveReason = effectiveReason || "HTTP_OK";
+  }
+
+  const normalizedResult = {
+    ...rawResult,
+    status: effectiveStatus,
+    reason: effectiveReason,
+  };
+
+  const isDown = effectiveStatus === STATUS.DOWN;
+  const isDegraded = effectiveStatus === STATUS.DEGRADED;
+
+  return {
+    normalizedResult,
+    parsedHttpStatus,
+    isDown,
+    isDegraded,
+    isUp: !isDown,
+    hasReachabilityFailure,
+  };
+};
+
+const buildResult = ({ checkingFor, outcome, timestamp = new Date().toISOString() }) => ({
   status: outcome.status,
   reason: outcome.reason,
   httpStatus: outcome.httpStatus,
@@ -484,20 +779,22 @@ const buildResult = ({ checkingFor, outcome }) => ({
   checkingFor,
 
   error: outcome.error,
-  timestamp: new Date().toISOString(),
+  timestamp,
 });
 
-const failedResult = (reason, error) =>
+const failedResult = (reason, error, timestamp = new Date().toISOString()) =>
   buildResult({
     checkingFor: null,
     outcome: { ...EMPTY_OUTCOME, status: STATUS.DOWN, reason, error },
+    timestamp,
   });
 
 
 export const checkUrl = async (targetUrl, options = {}) => {
+  const checkStartedAt = new Date().toISOString();
   try {
     const url = parseTarget(targetUrl);
-    if (!url) return failedResult("INVALID_URL", "ERR_INVALID_URL");
+    if (!url) return failedResult("INVALID_URL", "ERR_INVALID_URL", checkStartedAt);
 
     const config = normalizeOptions(options);
     const checkingFor = url.hostname;
@@ -522,13 +819,15 @@ export const checkUrl = async (targetUrl, options = {}) => {
       }
 
       attempts += 1;
-      outcome = await attemptCheck(url, config);
+      const attemptConfig =
+        attempts > 1 ? { ...config, bypassDnsCache: true } : config;
+      outcome = await attemptCheck(url, attemptConfig);
 
       if (!isRetryable(outcome) || attempts > config.retries) break;
     }
 
-    return buildResult({ checkingFor, outcome });
+    return buildResult({ checkingFor, outcome, timestamp: checkStartedAt });
   } catch {
-    return failedResult("INTERNAL_ERROR", "INTERNAL_ERROR");
+    return failedResult("INTERNAL_ERROR", "INTERNAL_ERROR", checkStartedAt);
   }
 };

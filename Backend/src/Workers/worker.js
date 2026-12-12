@@ -5,6 +5,8 @@ import { startTtfbWorker } from "./ttfb.Worker.js";
 import { startLighthouseWorker } from "./Lighthouse.Worker.js";
 import { startUptimeWorker } from "./uptime.Worker.js";
 import { startUptimeScheduler } from "../Services/uptimeScheduler.Service.js";
+import { startUptimeRetentionScheduler } from "../Services/uptimeRetention.Service.js";
+import { startMonthlyStatsScheduler } from "../Services/monthlyStatsCron.Service.js";
 import { startDnsWorker } from "./dnsRecordcheck.Worker.js";
 import { startRedirectWorker } from "./redirectCheck.Worker.js";
 import { startWhoisWorker } from "./whoisLookup.Worker.js";
@@ -40,6 +42,14 @@ export const startallworkers = () => {
   const upScheduler = startUptimeScheduler();
   activeWorkers.push(upScheduler);
   console.log("[Worker] Uptime scheduler active");
+
+  const retentionScheduler = startUptimeRetentionScheduler();
+  activeWorkers.push(retentionScheduler);
+  console.log("[Worker] Uptime retention scheduler active");
+
+  const statsScheduler = startMonthlyStatsScheduler();
+  activeWorkers.push(statsScheduler);
+  console.log("[Worker] Monthly stats scheduler active");
 
   // 4. DNS Record Check Worker (pg-boss)
   const dnsWorker = startDnsWorker();

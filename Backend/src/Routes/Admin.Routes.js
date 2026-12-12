@@ -30,6 +30,7 @@ import {
   getRoleAuditLogs,
   adminGetRunners,
   adminCreateRunner,
+  adminUpdateRunner,
   adminSetDefaultRunner,
   adminActivateRunner,
   adminToggleRunner,
@@ -150,6 +151,8 @@ router.post("/users/:userId/delete", checkAuth, isAdmin, DeleteUser);
 // ==========================================
 router.get("/runners", checkAuth, adminChecker, adminGetRunners);
 router.post("/runners", checkAuth, isAdmin, adminCreateRunner);
+router.put("/runners/:id", checkAuth, isAdmin, adminUpdateRunner);
+router.patch("/runners/:id", checkAuth, isAdmin, adminUpdateRunner);
 router.put("/runners/:id/default", checkAuth, isAdmin, adminSetDefaultRunner);
 router.put("/runners/:id/activate", checkAuth, isAdmin, adminActivateRunner);
 router.put("/runners/:id/toggle", checkAuth, isAdmin, adminToggleRunner);

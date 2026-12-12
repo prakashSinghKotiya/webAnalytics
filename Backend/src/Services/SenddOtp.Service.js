@@ -109,6 +109,14 @@ export async function sendSiteDownEmail(paramsOrTo, maybeUrl, maybeResult) {
 
   const formattedDate = new Date(checkedAt).toUTCString();
   const errorDetails = result?.error || result?.reason || "Connection Timeout / Unreachable";
+  const dnsSummary =
+    result?.DNSTime != null && result?.dnsAddress
+      ? `Resolved (${result.dnsAddress}, ${result.DNSTime} ms)`
+      : result?.DNSTime != null
+      ? `Resolved (${result.DNSTime} ms)`
+      : "Failed";
+  const ttfbSummary =
+    result?.ttfb != null ? `${result.ttfb} ms` : "Failed / No first byte received";
 
   const html = `
 <!DOCTYPE html>
@@ -184,6 +192,18 @@ export async function sendSiteDownEmail(paramsOrTo, maybeUrl, maybeResult) {
                           ${errorDetails}
                         </td>
                       </tr>
+                      <tr>
+                        <td style="padding: 6px 0; font-size: 14px; color: #6b7280; font-weight: 600;">DNS Lookup:</td>
+                        <td style="padding: 6px 0; font-size: 13px; color: #111827; font-family: monospace;">
+                          ${dnsSummary}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 6px 0; font-size: 14px; color: #6b7280; font-weight: 600;">TTFB:</td>
+                        <td style="padding: 6px 0; font-size: 13px; color: #111827; font-family: monospace;">
+                          ${ttfbSummary}
+                        </td>
+                      </tr>
                       ${
                         result?.responseTime
                           ? `
@@ -255,9 +275,11 @@ Status: DOWN
 HTTP Status: ${result?.httpStatus || "N/A"}
 Reason: ${failureReason}
 Error: ${errorDetails}
+DNS Lookup: ${dnsSummary}
+TTFB: ${ttfbSummary}
 Checked At: ${formattedDate}
 
-Please check your web server and hosting provider.
+Please check your DNS settings, SSL/TLS certificate, firewall, and server reachability.
 MonitorMyHost Monitoring
   `.trim();
 

@@ -75,10 +75,10 @@ export const socketAuthMiddleware = async (socket, next) => {
     const cookieGuestId = rawGuestCookie && cookieParser.signedCookie(rawGuestCookie, process.env.COOKIE_SECRET);
  
     let guestId = null;
-    if (typeof authGuestId === "string" && /^[a-f0-9]{32}$/i.test(authGuestId)) {
-      guestId = authGuestId;
-    } else if (typeof cookieGuestId === "string" && cookieGuestId !== rawGuestCookie && /^[a-f0-9]{32}$/i.test(cookieGuestId)) {
+    if (typeof cookieGuestId === "string" && cookieGuestId !== rawGuestCookie && /^[a-f0-9]{32}$/i.test(cookieGuestId)) {
       guestId = cookieGuestId;
+    } else if (typeof authGuestId === "string" && /^[a-f0-9]{32}$/i.test(authGuestId)) {
+      guestId = authGuestId;
     }
  
     if (guestId) {

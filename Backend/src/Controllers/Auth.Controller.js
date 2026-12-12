@@ -1,7 +1,7 @@
 import { prisma } from "../config/db.prismaSQL.js";
 import { verifyIdToken } from "../Services/gAuth.Service.js";
 import { gAuthSchema } from "../Validators/ZodSchema.js";
-import { guestCookieName } from "../Middleware/guestDemo.Mw.js";
+import { guestCookieName, getGuestCookieOptions } from "../Middleware/guestDemo.Mw.js";
 import z from "zod";
 
 export const loginwithGoogle = async (req, res, next) => {
@@ -79,14 +79,9 @@ export const loginwithGoogle = async (req, res, next) => {
       secure: true,
     });
 
-    res.clearCookie(guestCookieName, {
-      httpOnly: true,
-      signed: true,
-      secure: true,
-      sameSite: "none",
-    });
+    res.clearCookie(guestCookieName, getGuestCookieOptions(req));
 
-    const guestId = req.headers["x-guest-id"] || req.body?.guestId || req.signedCookies?.[guestCookieName];
+    const guestId = req.signedCookies?.[guestCookieName] || req.headers["x-guest-id"] || req.body?.guestId;
     if (guestId) {
       const io = req.app.get("io");
       if (io) {

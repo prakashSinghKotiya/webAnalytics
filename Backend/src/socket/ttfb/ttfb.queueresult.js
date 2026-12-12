@@ -39,6 +39,7 @@ export const handleQueueEvent = (queueEvent, region, io) => {
         region: data.region || region,
         result: data.result,
         status: data.status || "completed",
+        error: data.status === "failed" ? (data.result?.error || data.error || "TTFB measurement failed") : null,
       };
  
       const sockets = await io.in(roomId).fetchSockets();

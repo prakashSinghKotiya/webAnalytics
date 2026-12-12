@@ -2,8 +2,13 @@ import { prisma } from "../config/db.prismaSQL.js";
 import {
     createUptimeScheduler,
     updateUptimeScheduler,
-    removeUptimeScheduler
+    removeUptimeScheduler,
+    computeInitialNextCheckAt
 } from "../Services/uptimeScheduler.Service.js";
+import {
+    aggregateMonitor,
+    formatMonthlyStat,
+} from "../Services/monthlyStats.Service.js";
 
 import dns from "node:dns/promises";
 import net from "node:net";
@@ -146,7 +151,7 @@ const PRISMA_TO_INTERVAL = {
     "1h": "1h",
 };
 
-const MAX_MONITORS_PER_USER = 2
+const MAX_MONITORS_PER_USER = 100
 
 const toPrismaInterval = (val) => INTERVAL_TO_PRISMA[val] || "m5";
 const fromPrismaInterval = (val) => PRISMA_TO_INTERVAL[val] || val;
@@ -182,7 +187,7 @@ export const createMonitor = async (req, res) => {
     try {
         const { url, interval = "15m" } = req.body;
 
-        if(interval === "5m" || interval === "1m"){
+        if(interval === "5m" || interval === "5m"){
             return res.status(400).json({error:  "Coming soon !!"})
         }
 
@@ -214,11 +219,13 @@ if (monitorCount >= MAX_MONITORS_PER_USER) {
 }
         const hostinginfo = await getDomainHostingInfo(parsedurl.hostname);
 
+        const prismaInterval = toPrismaInterval(interval);
         const monitor = await prisma.uptimeMonitor.create({
             data: {
                 url: parsedurl.href,
-                interval: toPrismaInterval(interval),
+                interval: prismaInterval,
                 status: "active",
+                nextCheckAt: computeInitialNextCheckAt(interval),
                 userId,
                 hostinginfo: hostinginfo || undefined,
             }
@@ -272,7 +279,7 @@ export const updateMonitor = async (req, res) => {
         const { id } = req.params;
         const { url, interval, status } = req.body;
         
-         if(interval === "5m" || interval === "1m"){
+         if(interval === "5m" || interval === "5m"){
             return res.status(400).json({error:  "Coming soon !!"})
         }
 
@@ -442,7 +449,10 @@ export const resumeMonitor = async (req, res) => {
         
         const updated = await prisma.uptimeMonitor.update({
             where: { id: monitorId },
-            data: { status: "active" },
+            data: {
+                status: "active",
+                nextCheckAt: computeInitialNextCheckAt(fromPrismaInterval(monitor.interval)),
+            },
         });
 
         const updatedFormatted = formatMonitor(updated);
@@ -708,6 +718,245 @@ export const getRecentMonitorResults = async (req, res) => {
     }
 };
 
+export const getMonitorMonthlyStats = async (req, res) => {
+    try {
+        const userId = Number(req.user._id || req.user.id);
+        const { id } = req.params;
+        const monitorId = parseInt(id, 10);
+
+        if (Number.isNaN(monitorId)) {
+            return res.status(404).json({
+                success: false,
+                error: "Uptime monitor not found",
+            });
+        }
+
+        const monitor = await prisma.uptimeMonitor.findFirst({
+            where: { id: monitorId, userId },
+            select: { id: true, url: true },
+        });
+
+        if (!monitor) {
+            return res.status(404).json({
+                success: false,
+                error: "Uptime monitor not found",
+            });
+        }
+
+        const requestedMonths = parseInt(req.query.months, 10);
+        const limitMonths = Number.isInteger(requestedMonths)
+            ? Math.min(24, Math.max(1, requestedMonths))
+            : 6;
+
+        const rawStats = await prisma.monthlyUptimeStat.findMany({
+            where: { monitorId, userId },
+            orderBy: [{ year: "desc" }, { month: "desc" }],
+            take: limitMonths,
+        });
+
+        const stats = rawStats.map(formatMonthlyStat);
+
+        let current = null;
+        let previous = null;
+        let delta = null;
+
+        if (stats.length > 0) {
+            current = stats[0];
+            const prevYear = current.month === 1 ? current.year - 1 : current.year;
+            const prevMonth = current.month === 1 ? 12 : current.month - 1;
+
+            previous =
+                stats.find((s) => s.year === prevYear && s.month === prevMonth) || null;
+
+            if (previous) {
+                delta = {
+                    uptimePercent:
+                        current.uptimePercent !== null && previous.uptimePercent !== null
+                            ? Number((current.uptimePercent - previous.uptimePercent).toFixed(2))
+                            : null,
+                    avgResponseTime:
+                        current.avgResponseTime !== null && previous.avgResponseTime !== null
+                            ? Number((current.avgResponseTime - previous.avgResponseTime).toFixed(2))
+                            : null,
+                    downChecks: current.downChecks - previous.downChecks,
+                    incidentCount: current.incidentCount - previous.incidentCount,
+                };
+            }
+        }
+
+        return res.status(200).json({
+            success: true,
+            monitorId: String(monitor.id),
+            url: monitor.url,
+            stats,
+            current,
+            previous,
+            delta,
+        });
+    } catch (error) {
+        console.error("Error fetching monitor monthly stats:", error);
+        return res.status(500).json({
+            success: false,
+            error: "Failed to fetch monthly stats",
+        });
+    }
+};
+
+export const getMonthlyOverview = async (req, res) => {
+    try {
+        const userId = Number(req.user._id || req.user.id);
+
+        const monthAggs = await prisma.$queryRaw`
+            SELECT
+                "year",
+                "month",
+                SUM("totalChecks")::int AS "totalChecks",
+                SUM("upChecks")::int AS "upChecks",
+                SUM("degradedChecks")::int AS "degradedChecks",
+                SUM("downChecks")::int AS "downChecks",
+                SUM("responseTimeSumMs")::text AS "responseTimeSumMs",
+                SUM("responseTimeCount")::int AS "responseTimeCount",
+                SUM("incidentCount")::int AS "incidentCount"
+            FROM "MonthlyUptimeStat"
+            WHERE "userId" = ${userId}
+            GROUP BY "year", "month"
+            ORDER BY "year" DESC, "month" DESC
+            LIMIT 3
+        `;
+
+        if (!monthAggs || monthAggs.length === 0) {
+            return res.status(200).json({
+                success: true,
+                months: [],
+                currentMonth: null,
+                worstMonitor: null,
+            });
+        }
+
+        const months = monthAggs.map((row) => {
+            const total = Number(row.totalChecks || 0);
+            const up = Number(row.upChecks || 0);
+            const degraded = Number(row.degradedChecks || 0);
+            const down = Number(row.downChecks || 0);
+            const available = up + degraded;
+            const rtCount = Number(row.responseTimeCount || 0);
+            const rtSum = Number(row.responseTimeSumMs || 0);
+
+            const uptimePercent =
+                total > 0 ? Number(((available / total) * 100).toFixed(2)) : null;
+            const avgResponseTime =
+                rtCount > 0 ? Number((rtSum / rtCount).toFixed(2)) : null;
+
+            return {
+                year: Number(row.year),
+                month: Number(row.month),
+                totalChecks: total,
+                upChecks: up,
+                degradedChecks: degraded,
+                downChecks: down,
+                uptimePercent,
+                avgResponseTime,
+                incidentCount: Number(row.incidentCount || 0),
+            };
+        });
+
+        const currentMonth = months[0];
+
+        const worstRows = await prisma.$queryRaw`
+            SELECT
+                m."id" AS "monitorId",
+                m."url",
+                s."year",
+                s."month",
+                s."totalChecks"::int,
+                s."upChecks"::int,
+                s."degradedChecks"::int,
+                s."downChecks"::int,
+                ROUND(((s."upChecks" + s."degradedChecks")::numeric / NULLIF(s."totalChecks", 0) * 100), 2)::float8 AS "uptimePercent",
+                ROUND((s."responseTimeSumMs"::numeric / NULLIF(s."responseTimeCount", 0)), 2)::float8 AS "avgResponseTime"
+            FROM "MonthlyUptimeStat" s
+            JOIN "UptimeMonitor" m ON m."id" = s."monitorId"
+            WHERE s."userId" = ${userId}
+              AND s."year" = ${currentMonth.year}
+              AND s."month" = ${currentMonth.month}
+              AND s."totalChecks" > 0
+            ORDER BY "uptimePercent" ASC, s."downChecks" DESC
+            LIMIT 1
+        `;
+
+        const worstMonitor =
+            worstRows && worstRows.length > 0
+                ? {
+                      monitorId: String(worstRows[0].monitorId),
+                      url: worstRows[0].url,
+                      year: worstRows[0].year,
+                      month: worstRows[0].month,
+                      totalChecks: worstRows[0].totalChecks,
+                      upChecks: worstRows[0].upChecks,
+                      downChecks: worstRows[0].downChecks,
+                      uptimePercent: worstRows[0].uptimePercent,
+                      avgResponseTime: worstRows[0].avgResponseTime,
+                  }
+                : null;
+
+        return res.status(200).json({
+            success: true,
+            months,
+            currentMonth,
+            worstMonitor,
+        });
+    } catch (error) {
+        console.error("Error fetching monthly overview:", error);
+        return res.status(500).json({
+            success: false,
+            error: "Failed to fetch monthly overview",
+        });
+    }
+};
+
+export const refreshMonitorMonthlyStats = async (req, res) => {
+    try {
+        const userId = Number(req.user._id || req.user.id);
+        const { id } = req.params;
+        const monitorId = parseInt(id, 10);
+
+        if (Number.isNaN(monitorId)) {
+            return res.status(404).json({
+                success: false,
+                error: "Uptime monitor not found",
+            });
+        }
+
+        const monitor = await prisma.uptimeMonitor.findFirst({
+            where: { id: monitorId, userId },
+            select: { id: true, url: true },
+        });
+
+        if (!monitor) {
+            return res.status(404).json({
+                success: false,
+                error: "Uptime monitor not found",
+            });
+        }
+
+        const result = await aggregateMonitor(monitorId);
+
+        return res.status(200).json({
+            success: true,
+            message: "Monthly stats refreshed successfully",
+            monitorId: String(monitorId),
+            rowsProcessed: result.rowsProcessed,
+            aggregatedMonths: result.aggregatedMonths,
+        });
+    } catch (error) {
+        console.error("Error refreshing monitor monthly stats:", error);
+        return res.status(500).json({
+            success: false,
+            error: "Failed to refresh monthly stats",
+        });
+    }
+};
+
 // Re-export admin RBAC monitor controller functions
 export {
     adminGetMonitorStats,
@@ -731,6 +980,7 @@ export {
     adminExportMonitors,
     adminGetRunners,
     adminCreateRunner,
+    adminUpdateRunner,
     adminActivateRunner,
     adminTestRunner,
     adminDeleteRunner,

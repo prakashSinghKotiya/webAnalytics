@@ -11,6 +11,16 @@ const MAX_CONCURRENCY = Number(process.env.TTFB_MAX_CONCURRENCY || 50);
 const DEFAULT_SAMPLES = 3;
 const LAG_WARN_MS = 50; // flag results if event loop was lagging
 
+// ---------- Helpers ----------
+const round = (n) => (n == null ? null : Math.round(n * 100) / 100);
+
+function median(arr) {
+  if (!arr || arr.length === 0) return 0;
+  const s = [...arr].sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
 // ---------- Event loop lag monitor (so you can trust/flag results) ----------
 const loopDelay = monitorEventLoopDelay({ resolution: 10 });
 loopDelay.enable();
@@ -22,8 +32,9 @@ for (const [addr, bits] of [
   ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24],
   ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4],
 ]) blocked.addSubnet(addr, bits, "ipv4");
-for (const [addr, bits] of [["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]])
-  blocked.addSubnet(addr, bits, "ipv6");
+for (const [addr, bits] of [
+  ["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8],
+]) blocked.addSubnet(addr, bits, "ipv6");
 
 function isBlockedIp(ip, family) {
   if (family === 6 && ip.toLowerCase().startsWith("::ffff:")) {
@@ -83,13 +94,15 @@ function measureOnce(url, timeoutMs) {
         path: url.pathname + url.search,
         method: "GET",
         lookup: safeLookup,
-        agent: false,                 // fresh socket => true cold TTFB, no pool interference
+        agent: false, // fresh socket => true cold TTFB, no pool interference
         servername: net.isIP(url.hostname) ? undefined : url.hostname, // SNI
         signal: AbortSignal.timeout(timeoutMs),
         headers: {
           Host: url.host,
-          "User-Agent": "Mozilla/5.0 (compatible; TTFBMonitor/1.0)",
-          Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9",
           "Accept-Encoding": "identity", // avoid compression CPU skew
           Connection: "close",
         },
@@ -103,9 +116,9 @@ function measureOnce(url, timeoutMs) {
         done({
           success: true,
           statusCode: res.statusCode,
-          ok: res.statusCode >= 200 && res.statusCode < 300,
-          ttfb: round(ttfb),               // start -> first byte (curl time_starttransfer)
-          serverWait: round(waiting),      // request sent -> first byte
+          ok: res.statusCode >= 200 && res.statusCode < 400,
+          ttfb: round(waiting),              // headline: matches ByteCheck / DevTools "Waiting"
+          totalToFirstByte: round(ttfb),     // full: DNS + TCP + TLS + wait
           dns: round(t.dns),
           tcp: round(t.tcp),
           tls: round(t.tls),
@@ -133,14 +146,6 @@ function measureOnce(url, timeoutMs) {
   });
 }
 
-const round = (n) => Math.round(n * 100) / 100;
-
-function median(arr) {
-  const s = [...arr].sort((a, b) => a - b);
-  const m = Math.floor(s.length / 2);
-  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
-}
-
 // ---------- Public API ----------
 export async function measureTTFB(targetUrl, { timeoutMs = 20000, samples = DEFAULT_SAMPLES } = {}) {
   let normalized = String(targetUrl || "").trim();
@@ -148,7 +153,7 @@ export async function measureTTFB(targetUrl, { timeoutMs = 20000, samples = DEFA
 
   let url;
   try {
-    normalized = normalizePublicHttpUrl(normalized); // your existing validator
+    normalized = normalizePublicHttpUrl(normalized); // existing validator
     url = new URL(normalized);
   } catch (e) {
     return { success: false, statusCode: null, ttfb: null, error: e.message || "Invalid URL" };
@@ -157,11 +162,13 @@ export async function measureTTFB(targetUrl, { timeoutMs = 20000, samples = DEFA
   await acquire();
   try {
     loopDelay.reset();
+    const sampleCount = Math.max(1, Number(samples) || DEFAULT_SAMPLES);
     const results = [];
-    for (let i = 0; i < samples; i++) {
+
+    for (let i = 0; i < sampleCount; i++) {
       const r = await measureOnce(url, timeoutMs); // sequential: samples don't compete with each other
       results.push(r);
-      if (!r.success && r.statusCode === 408) break; // don't burn time on a dead host
+      if (!r.success && (r.statusCode === 408 || r.error?.includes("Blocked"))) break; // don't burn time on dead or blocked host
     }
 
     const good = results.filter((r) => r.success);
@@ -174,16 +181,15 @@ export async function measureTTFB(targetUrl, { timeoutMs = 20000, samples = DEFA
       success: true,
       statusCode: good[good.length - 1].statusCode,
       ok: good[good.length - 1].ok,
-       ttfb: pick("serverWait"),        // headline: matches ByteCheck / DevTools "Waiting"
-    totalToFirstByte: pick("ttfb"),   // full: DNS + TCP + TLS + wait
-     
+      ttfb: pick("ttfb"),                // headline: matches ByteCheck / DevTools "Waiting"
+      totalToFirstByte: pick("totalToFirstByte"), // full: DNS + TCP + TLS + wait
       dns: pick("dns"),
       tcp: pick("tcp"),
       tls: pick("tls"),
       min: round(Math.min(...good.map((r) => r.ttfb))),
       max: round(Math.max(...good.map((r) => r.ttfb))),
       samples: good.length,
-      reliable: lagMs < LAG_WARN_MS, // false => your worker was overloaded, discard/retry
+      reliable: lagMs < LAG_WARN_MS, // false => worker was overloaded, discard/retry
     };
   } finally {
     release();

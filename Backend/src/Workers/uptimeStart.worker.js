@@ -1,6 +1,7 @@
 import { connectprismaSQLdb } from "../config/db.prismaSQL.js";
 import { startUptimeWorker } from "./uptime.Worker.js";
 import { startUptimeScheduler } from "../Services/uptimeScheduler.Service.js";
+import { startUptimeRetentionScheduler } from "../Services/uptimeRetention.Service.js";
 import { stopUptimeQueue } from "../queue/uptime.queue.js";
 
 console.log("[Uptime Worker Process] Connecting to database...");
@@ -18,11 +19,15 @@ console.log("[Uptime Worker] Worker started and listening for probe check jobs."
 const scheduler = await startUptimeScheduler();
 console.log("[Uptime Worker] Recurring scheduler active.");
 
+const retentionScheduler = await startUptimeRetentionScheduler();
+console.log("[Uptime Worker] Daily UptimeResult retention scheduler active.");
+
 const shutdown = async (signal) => {
   console.log(`\n[Uptime Worker Process] Received ${signal}. Shutting down safely...`);
   await Promise.allSettled([
     worker?.close?.(),
     scheduler?.close?.(),
+    retentionScheduler?.close?.(),
   ]);
   await stopUptimeQueue();
   console.log("[Uptime Worker Process] Uptime worker and scheduler shut down cleanly.");

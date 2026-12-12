@@ -20,7 +20,7 @@ export const boss = new PgBoss({
   archiveFailedAfterSeconds: 300,
   deleteAfterHours: 1,
 
-  // Polling interval (v8 polls Postgres for new jobs)
+  // Polling interval
   newJobCheckInterval: 500, // ms
 });
 

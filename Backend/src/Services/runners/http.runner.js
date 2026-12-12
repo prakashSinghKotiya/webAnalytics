@@ -1,4 +1,6 @@
 
+import { getUptimeRunnerTimeoutMs } from "../../config/uptime.config.js";
+
 export const runHttpBatch = async (monitors, config = {}) => {
   if (!Array.isArray(monitors) || monitors.length === 0) {
     return [];
@@ -17,6 +19,7 @@ export const runHttpBatch = async (monitors, config = {}) => {
     );
   }
 
+  const timeoutMs = getUptimeRunnerTimeoutMs();
   const response = await fetch(endpointUrl, {
     method: "POST",
     headers: {
@@ -26,7 +29,7 @@ export const runHttpBatch = async (monitors, config = {}) => {
     body: JSON.stringify({
       monitors: monitors.map((m) => ({ id: m.id, url: m.url })),
     }),
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!response.ok) {

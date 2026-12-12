@@ -1,7 +1,7 @@
 import bcrypt from "bcrypt";
 import { loginSchema, registerSchema, forgotPasswordSchema } from "../Validators/ZodSchema.js";
 import z from "zod";
-import { guestCookieName } from "../Middleware/guestDemo.Mw.js";
+import { guestCookieName, getGuestCookieOptions } from "../Middleware/guestDemo.Mw.js";
 import { removeUptimeScheduler } from "../Services/uptimeScheduler.Service.js";
 import { prisma } from "../config/db.prismaSQL.js";
 import { sendOtp } from "../Services/SenddOtp.Service.js";
@@ -261,15 +261,10 @@ export const loginUser = async (req, res, next) => {
     });
 
     // Clear guest cookie on login so the client is no longer in guest mode
-    res.clearCookie(guestCookieName, {
-      httpOnly: true,
-      signed: true,
-      sameSite: "lax",
-      secure: true,
-    });
+    res.clearCookie(guestCookieName, getGuestCookieOptions(req));
 
     // If an existing socket was connected under this guest session, migrate it to the user room
-    const guestId = req.headers["x-guest-id"] || req.body?.guestId || req.signedCookies?.[guestCookieName];
+    const guestId = req.signedCookies?.[guestCookieName] || req.headers["x-guest-id"] || req.body?.guestId;
     if (guestId) {
       const io = req.app.get("io");
       if (io) {
@@ -584,12 +579,7 @@ export const logout = async (req, res) => {
       sameSite: "lax",
       secure: true,
     });
-    res.clearCookie(guestCookieName, {
-      httpOnly: true,
-      signed: true,
-      secure: true,
-      sameSite: "lax",
-    });
+    res.clearCookie(guestCookieName, getGuestCookieOptions(req));
     res.status(204).end();
   }
 };

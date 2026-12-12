@@ -17,6 +17,7 @@ import RedirectCheckRoutes from './Routes/redirectCheck.Routes.js';
 import WhoisLookupRoutes from './Routes/whoisLookup.Routes.js';
 import Hostingreview from "./Routes/Hostingreview.Routes.js";
 import ContactRoutes from "./Routes/Contact.Routes.js";
+import { UPLOAD_ROOT } from './Middleware/upload.Mw.js';
 
 import { connectprismaSQLdb, prisma } from './config/db.prismaSQL.js';
 import { resolveServiceRecord } from './Services/jobIdResolver.Service.js';
@@ -84,6 +85,17 @@ export const corsOptions = {
 
 app.use(cors(corsOptions));
 //app.options('*', cors(corsOptions));
+
+// Serve uploaded public static assets (hosting review images, etc.)
+app.use(
+  '/uploads',
+  express.static(UPLOAD_ROOT, {
+    maxAge: '7d',
+    setHeaders: (res) => {
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    },
+  })
+);
 
 app.get('/', (req, res) => {
   res.send('running server');
@@ -204,6 +216,7 @@ app.get('/demo/status/:service/:id', optionalActor, async (req, res) => {
 
 
 
+app.use("/api/review", Hostingreview);
 app.use("/review", Hostingreview);
 app.use("/api/contact", ContactRoutes);
 app.use("/contact", ContactRoutes);
