@@ -8,5 +8,5 @@ node_modules
 .windsurf
 test
 
-index.js
-server.js
+/src/index.js
+/src/server.js
