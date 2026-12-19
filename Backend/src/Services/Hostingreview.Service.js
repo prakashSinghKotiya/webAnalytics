@@ -70,6 +70,7 @@ async function groupMonitorsByProvider() {
   const rows = await prisma.$queryRaw`
     SELECT
       m.id,
+      m.url,
       m.status::text                    AS status,
       m.hostinginfo->>'hostedBy'        AS "hostedBy"
     FROM "UptimeMonitor" m
@@ -83,10 +84,12 @@ async function groupMonitorsByProvider() {
     if (!key) continue;
     let g = groups.get(key);
     if (!g) {
-      g = { key, variants: new Map(), monitorIds: [], activeMonitors: 0 };
+      g = { key, variants: new Map(), monitorIds: [], monitors: [], activeMonitors: 0 };
       groups.set(key, g);
     }
-    g.monitorIds.push(Number(row.id));
+    const id = Number(row.id);
+    g.monitorIds.push(id);
+    g.monitors.push({ id, url: row.url, status: row.status });
     if (row.status === 'active') g.activeMonitors += 1;
     g.variants.set(row.hostedBy, (g.variants.get(row.hostedBy) ?? 0) + 1);
   }
@@ -246,12 +249,20 @@ function performanceScore(uptime, avgRt) {
 /* ------------------------------------------------------------------ */
 
 /** Returned when a group exists but has zero results in the window. */
-function emptyStats(group, now) {
+function emptyStats(group, now, opts = {}) {
+  const totalMonitors = opts.totalMonitors ?? group.monitorIds.length;
+  const activeMonitors = opts.activeMonitors ?? group.activeMonitors;
+  const availableTotal = opts.availableTotal ?? group.monitorIds.length;
+  const isFiltered = Boolean(opts.isFiltered);
+  const selectedMonitorIds = opts.selectedMonitorIds ?? [];
+
   return {
     provider:        { key: group.key, name: group.name },
     generatedAt:     now.toISOString(),
     meetsMinimumData: false,
-    monitors:        { total: group.monitorIds.length, active: group.activeMonitors },
+    monitors:        { total: totalMonitors, active: activeMonitors, availableTotal },
+    selectedMonitorIds,
+    isFiltered,
     checks:          { total: 0, up: 0, down: 0, firstAt: null, lastAt: null, windowDays: 0 },
     uptime:          { percentage: null, last7Days: null, previous7Days: null, changePoints: null },
     responseTime:    { avg: null, min: null, max: null, median: null, p95: null, last7DaysAvg: null, changePercent: null },
@@ -302,21 +313,124 @@ export async function listProviders() {
 }
 
 /**
+ * List every monitor (website) belonging to one provider with its 30-day health metrics.
+ * ADMIN ONLY — exposes customer URLs so admins can exclude broken sites from review stats.
+ * Returns null when no monitor belongs to the provider key.
+ */
+export async function listProviderMonitors(providerKey) {
+  const groups = await groupMonitorsByProvider();
+  const group  = groups.get(providerKey);
+  if (!group) return null;
+  if (!group.monitorIds.length) return [];
+
+  const now  = new Date();
+  const from = new Date(now.getTime() - RETENTION_DAYS * DAY_MS);
+  const base = baseRows(group.monitorIds, from, now);
+
+  const rows = await prisma.$queryRaw`
+    SELECT
+      mid                                          AS "monitorId",
+      COUNT(*)::int                                AS total,
+      COUNT(CASE WHEN s = 'UP'   THEN 1 END)::int  AS up,
+      COUNT(CASE WHEN s = 'DOWN' THEN 1 END)::int  AS down,
+      AVG(CASE WHEN s = 'UP' THEN rt END)::float8  AS "avgRt",
+      MAX(at)                                      AS "lastAt"
+    FROM (${base}) t
+    GROUP BY mid`;
+
+  const byId = new Map(rows.map((r) => [Number(r.monitorId), r]));
+
+  return group.monitors
+    .map((m) => {
+      const stats = byId.get(m.id);
+      const totalChecks = num(stats?.total) ?? 0;
+      const upChecks    = num(stats?.up) ?? 0;
+      const downChecks  = num(stats?.down) ?? 0;
+      return {
+        id:               m.id,
+        url:              m.url,
+        status:           m.status,
+        totalChecks,
+        upChecks,
+        downChecks,
+        uptimePercentage: pct(upChecks, totalChecks),
+        avgResponseTime:  round(stats?.avgRt),
+        lastCheckedAt:    stats?.lastAt ? new Date(stats.lastAt).toISOString() : null,
+      };
+    })
+    .sort((a, b) => (b.totalChecks - a.totalChecks) || a.url.localeCompare(b.url));
+}
+
+/**
+ * Validate that a list of monitor IDs all belong to the given provider key.
+ * Empty/null input means "all monitors" and is always valid when the provider exists.
+ */
+export async function validateProviderMonitorIds(providerKey, monitorIds) {
+  const groups = await groupMonitorsByProvider();
+  const group  = groups.get(providerKey);
+  if (!group) return { exists: false, valid: false, invalidIds: [], normalizedIds: [], availableIds: [] };
+
+  const uniqueIds = Array.isArray(monitorIds)
+    ? [...new Set(monitorIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))]
+    : [];
+
+  if (!uniqueIds.length) {
+    return { exists: true, valid: true, invalidIds: [], normalizedIds: [], availableIds: group.monitorIds };
+  }
+
+  const allowed = new Set(group.monitorIds);
+  const invalidIds = uniqueIds.filter((id) => !allowed.has(id));
+
+  return {
+    exists: true,
+    valid: invalidIds.length === 0,
+    invalidIds,
+    normalizedIds: uniqueIds.filter((id) => allowed.has(id)),
+    availableIds: group.monitorIds,
+  };
+}
+
+/**
  * Full statistical profile for one provider.
  * Returns null when no monitor belongs to the provider key.
+ *
+ * When `selectedMonitorIds` is a non-empty array, restricts all computations
+ * to the intersection of those IDs with the provider's current monitors.
+ * When empty/null, aggregates all monitors belonging to the provider.
  *
  * Uses a 30-day window (matching UptimeResult retention) instead of epoch
  * so the query always hits the checkedAt index efficiently.
  */
-export async function computeProviderStats(providerKey) {
+export async function computeProviderStats(providerKey, selectedMonitorIds = null) {
   const groups = await groupMonitorsByProvider();
   const group  = groups.get(providerKey);
   if (!group) return null;
 
-  const ids = group.monitorIds;
-  if (!ids.length) return emptyStats(group, new Date());
+  const isFiltered = Array.isArray(selectedMonitorIds) && selectedMonitorIds.length > 0;
+  let ids = group.monitorIds;
+  let activeCount = group.activeMonitors;
 
-  const now  = new Date();
+  if (isFiltered) {
+    const allowedSet = new Set(group.monitorIds);
+    const uniqueRequested = [...new Set(
+      selectedMonitorIds.map(Number).filter((id) => Number.isInteger(id) && id > 0)
+    )];
+    ids = uniqueRequested.filter((id) => allowedSet.has(id));
+    const selectedSet = new Set(ids);
+    activeCount = group.monitors.filter((m) => selectedSet.has(m.id) && m.status === 'active').length;
+  }
+
+  const now = new Date();
+  if (!ids.length) {
+    return emptyStats(group, now, {
+      totalMonitors: 0,
+      activeMonitors: 0,
+      availableTotal: group.monitorIds.length,
+      selectedMonitorIds: [],
+      isFiltered,
+    });
+  }
+
   const from = new Date(now.getTime() - RETENTION_DAYS * DAY_MS); // 30-day window
   const d7   = new Date(now.getTime() - 7  * DAY_MS);
   const d14  = new Date(now.getTime() - 14 * DAY_MS);
@@ -332,7 +446,15 @@ export async function computeProviderStats(providerKey) {
   ]);
 
   const total       = num(overall?.total) ?? 0;
-  if (total === 0)  return emptyStats(group, now);
+  if (total === 0) {
+    return emptyStats(group, now, {
+      totalMonitors: ids.length,
+      activeMonitors: activeCount,
+      availableTotal: group.monitorIds.length,
+      selectedMonitorIds: isFiltered ? ids : [],
+      isFiltered,
+    });
+  }
 
   const uptime      = pct(num(overall?.up), total);
   const uptime7     = pct(num(last7?.up),   num(last7?.total));
@@ -350,7 +472,9 @@ export async function computeProviderStats(providerKey) {
     provider:         { key: group.key, name: group.name },
     generatedAt:      now.toISOString(),
     meetsMinimumData: total >= MIN_CHECKS,
-    monitors:         { total: ids.length, active: group.activeMonitors },
+    monitors:         { total: ids.length, active: activeCount, availableTotal: group.monitorIds.length },
+    selectedMonitorIds: isFiltered ? ids : [],
+    isFiltered,
     checks: {
       total,
       up:       num(overall?.up)   ?? 0,

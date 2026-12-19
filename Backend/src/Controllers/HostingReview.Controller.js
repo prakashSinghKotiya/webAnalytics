@@ -1,7 +1,13 @@
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 
-import { computeProviderStats, listProviders, MIN_CHECKS } from '../Services/Hostingreview.Service.js';
+import {
+  computeProviderStats,
+  listProviders,
+  listProviderMonitors,
+  validateProviderMonitorIds,
+  MIN_CHECKS,
+} from '../Services/Hostingreview.Service.js';
 import { prisma } from '../config/db.prismaSQL.js';
 import { safelyDeleteLocalImage } from '../Middleware/upload.Mw.js';
 import { triggerPrerender } from '../Services/prerenderTrigger.Service.js';
@@ -63,6 +69,56 @@ const parseId = (raw) => {
 };
 
 /**
+ * Parse a monitorIds query parameter (?monitorIds=1,2,3 or ?monitorIds=1&monitorIds=2)
+ * into a deduplicated array of positive integers. Returns { valid: false } on malformed tokens.
+ */
+function parseMonitorIdsQuery(raw) {
+  if (raw === undefined || raw === null || raw === '') {
+    return { valid: true, ids: [] };
+  }
+  const tokens = (Array.isArray(raw) ? raw : [raw])
+    .flatMap((v) => String(v).split(','))
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (!tokens.length) return { valid: true, ids: [] };
+
+  const ids = [];
+  for (const token of tokens) {
+    if (!/^\d+$/.test(token)) return { valid: false, ids: [] };
+    const n = Number(token);
+    if (!Number.isInteger(n) || n <= 0) return { valid: false, ids: [] };
+    ids.push(n);
+  }
+  return { valid: true, ids: [...new Set(ids)] };
+}
+
+/**
+ * Compare two integer arrays as sets (order-insensitive).
+ */
+function sameIdSet(a = [], b = []) {
+  const sa = new Set(Array.isArray(a) ? a.map(Number) : []);
+  const sb = new Set(Array.isArray(b) ? b.map(Number) : []);
+  if (sa.size !== sb.size) return false;
+  for (const id of sa) {
+    if (!sb.has(id)) return false;
+  }
+  return true;
+}
+
+/**
+ * Invalidate all cached live-stats entries for a given providerKey.
+ */
+function invalidateProviderStatsCache(providerKey) {
+  const prefix = `${providerKey}:`;
+  for (const key of statsCache.keys()) {
+    if (key === providerKey || key.startsWith(prefix)) {
+      statsCache.delete(key);
+    }
+  }
+}
+
+/**
  * Safely parses and bounds pagination parameters from req.query.
  * Handles negative values, non-numeric strings, and sets bounded defaults.
  * Supports `all=true` or `paginate=false` to bypass pagination if required by admin dropdowns.
@@ -105,14 +161,15 @@ export const buildPagination = (total, page, limit, isAll = false) => {
  * not supplied by the admin on updates.
  */
 const editorial = z.object({
-  title:       z.string().trim().min(5).max(200),
-  reviewText:  z.string().trim().min(50).max(50_000),
-  providerName: z.string().trim().min(1).max(255),
-  rating:      z.number().min(0).max(5),
-  pros:        z.array(z.string().trim().min(1).max(300)).max(15),
-  cons:        z.array(z.string().trim().min(1).max(300)).max(15),
-  extra:       z.record(z.string(), z.unknown()),
-  image:       z.string().trim().nullable().optional(),
+  title:              z.string().trim().min(5).max(200),
+  reviewText:         z.string().trim().min(50).max(50_000),
+  providerName:       z.string().trim().min(1).max(255),
+  rating:             z.number().min(0).max(5),
+  pros:               z.array(z.string().trim().min(1).max(300)).max(15),
+  cons:               z.array(z.string().trim().min(1).max(300)).max(15),
+  extra:              z.record(z.string(), z.unknown()),
+  image:              z.string().trim().nullable().optional(),
+  selectedMonitorIds: z.array(z.number().int().positive()).max(500).optional(),
 });
 
 /**
@@ -120,15 +177,16 @@ const editorial = z.object({
  * identify which provider's stats to pull. Everything else is optional.
  */
 const createSchema = z.object({
-  title:        z.string().trim().min(5).max(200),
-  reviewText:   z.string().trim().min(50).max(50_000),
-  providerKey:  z.string().trim().min(1).max(255),
-  providerName: z.string().trim().min(1).max(255).optional(),
-  rating:       z.number().min(0).max(5).optional(),
-  pros:         z.array(z.string().trim().min(1).max(300)).max(15).optional(),
-  cons:         z.array(z.string().trim().min(1).max(300)).max(15).optional(),
-  extra:        z.record(z.string(), z.unknown()).optional(),
-  image:        z.string().trim().nullable().optional(),
+  title:              z.string().trim().min(5).max(200),
+  reviewText:         z.string().trim().min(50).max(50_000),
+  providerKey:        z.string().trim().min(1).max(255),
+  providerName:       z.string().trim().min(1).max(255).optional(),
+  rating:             z.number().min(0).max(5).optional(),
+  pros:               z.array(z.string().trim().min(1).max(300)).max(15).optional(),
+  cons:               z.array(z.string().trim().min(1).max(300)).max(15).optional(),
+  extra:              z.record(z.string(), z.unknown()).optional(),
+  image:              z.string().trim().nullable().optional(),
+  selectedMonitorIds: z.array(z.number().int().positive()).max(500).optional(),
 });
 
 /**
@@ -179,6 +237,29 @@ function normalizeReviewRequestBody(req) {
     }
   }
 
+  // Parse selectedMonitorIds from JSON array string or comma-separated string
+  if (typeof body.selectedMonitorIds === 'string') {
+    const raw = body.selectedMonitorIds.trim();
+    if (raw === '') {
+      body.selectedMonitorIds = [];
+    } else {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          body.selectedMonitorIds = parsed.map((v) => Number(v));
+        }
+      } catch {
+        body.selectedMonitorIds = raw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((s) => Number(s));
+      }
+    }
+  } else if (Array.isArray(body.selectedMonitorIds)) {
+    body.selectedMonitorIds = body.selectedMonitorIds.map((v) => Number(v));
+  }
+
   // If a file was uploaded, attach relative image path
   if (req.file) {
     const imagePath = `/uploads/images/hosting-reviews/${req.file.filename}`;
@@ -218,11 +299,15 @@ const validate = (schema, body, res) => {
 const STATS_TTL_MS = 5 * 60 * 1000;
 const statsCache   = new Map();
 
-async function cachedLiveStats(providerKey) {
-  const hit = statsCache.get(providerKey);
+async function cachedLiveStats(providerKey, selectedMonitorIds = []) {
+  const ids = Array.isArray(selectedMonitorIds) && selectedMonitorIds.length > 0
+    ? [...new Set(selectedMonitorIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))].sort((a, b) => a - b)
+    : [];
+  const cacheKey = `${providerKey}:${ids.length ? ids.join(',') : 'all'}`;
+  const hit = statsCache.get(cacheKey);
   if (hit && hit.expires > Date.now()) return hit.value;
-  const value = await computeProviderStats(providerKey);
-  statsCache.set(providerKey, { value, expires: Date.now() + STATS_TTL_MS });
+  const value = await computeProviderStats(providerKey, ids);
+  statsCache.set(cacheKey, { value, expires: Date.now() + STATS_TTL_MS });
   return value;
 }
 
@@ -292,11 +377,40 @@ export const getAvailableProviders = wrap(async (req, res) => {
 });
 
 /**
+ * GET /review/admin/providers/:providerKey/monitors
+ * Lists every website (monitor) belonging to a provider with 30-day health metrics.
+ * Admin-only so customer URLs are never exposed publicly.
+ */
+export const getProviderMonitors = wrap(async (req, res) => {
+  const monitors = await listProviderMonitors(req.params.providerKey);
+  if (!monitors) return sendError(res, 404, 'No monitors found for this provider');
+  res.json({ success: true, minChecks: MIN_CHECKS, data: monitors });
+});
+
+/**
  * GET /review/admin/providers/:providerKey/stats
- * Live stats preview while the admin is writing a review.
+ * Live stats preview while the admin is writing or editing a review.
+ * Accepts optional ?monitorIds=1,2,3 to filter stats to selected websites.
  */
 export const previewProviderStats = wrap(async (req, res) => {
-  const stats = await computeProviderStats(req.params.providerKey);
+  const parsedIds = parseMonitorIdsQuery(req.query.monitorIds);
+  if (!parsedIds.valid) {
+    return sendError(res, 400, 'Invalid monitorIds query parameter; expected comma-separated positive integers');
+  }
+
+  if (parsedIds.ids.length > 0) {
+    const check = await validateProviderMonitorIds(req.params.providerKey, parsedIds.ids);
+    if (!check.exists) return sendError(res, 404, 'No monitors found for this provider');
+    if (!check.valid) {
+      return sendError(
+        res,
+        400,
+        `Some selected monitor IDs do not belong to provider "${req.params.providerKey}": ${check.invalidIds.join(', ')}`,
+      );
+    }
+  }
+
+  const stats = await computeProviderStats(req.params.providerKey, parsedIds.ids);
   if (!stats) return sendError(res, 404, 'No monitors found for this provider');
   res.json({ success: true, data: stats });
 });
@@ -412,7 +526,27 @@ export const createReview = wrap(async (req, res) => {
     return;
   }
 
-  const stats = await computeProviderStats(body.providerKey);
+  const requestedIds = body.selectedMonitorIds ?? [];
+  if (requestedIds.length > 0) {
+    const check = await validateProviderMonitorIds(body.providerKey, requestedIds);
+    if (!check.exists) {
+      if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+      if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+      return sendError(res, 404, 'No monitors found for this provider');
+    }
+    if (!check.valid) {
+      if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+      if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+      return sendError(
+        res,
+        400,
+        `Some selected monitor IDs do not belong to provider "${body.providerKey}": ${check.invalidIds.join(', ')}`,
+      );
+    }
+  }
+
+  const normalizedMonitorIds = [...new Set(requestedIds)];
+  const stats = await computeProviderStats(body.providerKey, normalizedMonitorIds);
   if (!stats) {
     if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
     if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
@@ -442,18 +576,19 @@ export const createReview = wrap(async (req, res) => {
   try {
     const review = await prisma.hostingReview.create({
       data: {
-        providerKey:    stats.provider.key,
+        providerKey:        stats.provider.key,
         providerName,
-        slug:           candidateSlug,
-        title:          body.title,
-        reviewText:     body.reviewText,
-        rating:         body.rating    ?? null,
-        pros:           body.pros      ?? [],
-        cons:           body.cons      ?? [],
-        extra:          body.extra     ?? {},   // Prisma Json field rejects undefined
+        slug:               candidateSlug,
+        title:              body.title,
+        reviewText:         body.reviewText,
+        rating:             body.rating    ?? null,
+        pros:               body.pros      ?? [],
+        cons:               body.cons      ?? [],
+        extra:              body.extra     ?? {},   // Prisma Json field rejects undefined
         image,
         stats,
-        statsUpdatedAt: new Date(),
+        statsUpdatedAt:     new Date(),
+        selectedMonitorIds: normalizedMonitorIds,
         adminId,
       },
     });
@@ -543,6 +678,51 @@ export const updateReview = wrap(async (req, res) => {
     data.slug = candidateSlug;
   }
 
+  // If selectedMonitorIds was provided and changed, validate and recompute stats snapshot
+  let monitorSelectionChanged = false;
+  if (body.selectedMonitorIds !== undefined) {
+    const nextIds = [...new Set(body.selectedMonitorIds)];
+    if (!sameIdSet(nextIds, existing.selectedMonitorIds)) {
+      if (nextIds.length > 0) {
+        const check = await validateProviderMonitorIds(existing.providerKey, nextIds);
+        if (!check.exists) {
+          if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+          if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+          return sendError(res, 404, 'No monitors found for this provider');
+        }
+        if (!check.valid) {
+          if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+          if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+          return sendError(
+            res,
+            400,
+            `Some selected monitor IDs do not belong to provider "${existing.providerKey}": ${check.invalidIds.join(', ')}`,
+          );
+        }
+      }
+
+      const recomputed = await computeProviderStats(existing.providerKey, nextIds);
+      if (!recomputed || !recomputed.meetsMinimumData) {
+        if (req.file) await safelyDeleteLocalImage(`/uploads/images/hosting-reviews/${req.file.filename}`);
+        if (req.reviewerFile) await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
+        const count = recomputed?.checks?.total ?? 0;
+        return sendError(
+          res,
+          422,
+          `Not enough monitoring data for the selected websites (${count}/${MIN_CHECKS} checks required)`,
+        );
+      }
+
+      data.selectedMonitorIds = nextIds;
+      data.stats = recomputed;
+      data.statsUpdatedAt = new Date();
+      monitorSelectionChanged = true;
+    } else {
+      // Keep canonical array without forcing unnecessary stats recompute
+      delete data.selectedMonitorIds;
+    }
+  }
+
   let review;
   try {
     review = await prisma.hostingReview.update({ where: { id }, data });
@@ -555,6 +735,10 @@ export const updateReview = wrap(async (req, res) => {
       await safelyDeleteLocalImage(`/uploads/images/reviewers/${req.reviewerFile.filename}`);
     }
     throw err;
+  }
+
+  if (monitorSelectionChanged) {
+    invalidateProviderStatsCache(existing.providerKey);
   }
 
   // If DB update succeeded and a new image was uploaded, safely delete previous local image
@@ -587,11 +771,11 @@ export const refreshReviewStats = wrap(async (req, res) => {
 
   const existing = await prisma.hostingReview.findUnique({
     where:  { id },
-    select: { providerKey: true },
+    select: { providerKey: true, selectedMonitorIds: true },
   });
   if (!existing) return sendError(res, 404, 'Review not found');
 
-  const stats = await computeProviderStats(existing.providerKey);
+  const stats = await computeProviderStats(existing.providerKey, existing.selectedMonitorIds);
   if (!stats || stats.checks.total === 0) {
     return sendError(res, 409, 'No live monitoring data available; existing snapshot was kept');
   }
@@ -601,7 +785,7 @@ export const refreshReviewStats = wrap(async (req, res) => {
     data:  { stats, statsUpdatedAt: new Date() },
   });
 
-  statsCache.delete(existing.providerKey);
+  invalidateProviderStatsCache(existing.providerKey);
   res.json({ success: true, data: review });
   if (review.isPublished) {
     triggerPrerender(review.slug, 'update');
@@ -622,7 +806,7 @@ export const setPublished = wrap(async (req, res) => {
 
   const existing = await prisma.hostingReview.findUnique({
     where:  { id },
-    select: { providerKey: true, publishedAt: true },
+    select: { providerKey: true, publishedAt: true, selectedMonitorIds: true },
   });
   if (!existing) return sendError(res, 404, 'Review not found');
 
@@ -633,7 +817,7 @@ export const setPublished = wrap(async (req, res) => {
     data.publishedAt = existing.publishedAt ?? new Date();
     // Freeze the freshest numbers at publish time.
     // If live data is gone (e.g. monitor deleted), keep the existing snapshot.
-    const stats = await computeProviderStats(existing.providerKey);
+    const stats = await computeProviderStats(existing.providerKey, existing.selectedMonitorIds);
     if (stats && stats.checks.total > 0) {
       data.stats          = stats;
       data.statsUpdatedAt = new Date();
@@ -641,6 +825,7 @@ export const setPublished = wrap(async (req, res) => {
   }
 
   const review = await prisma.hostingReview.update({ where: { id }, data });
+  invalidateProviderStatsCache(existing.providerKey);
   res.json({ success: true, data: review });
   triggerPrerender(review.slug, parsed.data.published ? 'publish' : 'unpublish');
 });
@@ -761,7 +946,7 @@ export const getReviewBySlug = wrap(async (req, res) => {
 
   let live = null;
   try {
-    live = await cachedLiveStats(review.providerKey);
+    live = await cachedLiveStats(review.providerKey, review.selectedMonitorIds);
   } catch (err) {
     console.error('[HostingReview] live stats failed, falling back to snapshot:', err.message);
   }

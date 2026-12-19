@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { createReview, deleteReview, getAllReviews, getAllReviewsAdmin, getAvailableProviders, getReviewByIdAdmin, getReviewBySlug, previewProviderStats, refreshReviewStats, setPublished, updateReview } from '../Controllers/HostingReview.Controller.js';
+import { createReview, deleteReview, getAllReviews, getAllReviewsAdmin, getAvailableProviders, getProviderMonitors, getReviewByIdAdmin, getReviewBySlug, previewProviderStats, refreshReviewStats, setPublished, updateReview } from '../Controllers/HostingReview.Controller.js';
 import checkAuth, { adminChecker } from '../Middleware/authentication.Mw.js';
 import { hostingReviewUploadMiddleware } from '../Middleware/upload.Mw.js';
 import ReviewCommentRoutes from './ReviewComment.Routes.js';
@@ -12,6 +12,7 @@ router.use('/', ReviewCommentRoutes);
 
 // ---------- ADMIN (must be declared BEFORE the public /:slug route) ----------
 router.get('/admin/providers',checkAuth, adminChecker, getAvailableProviders);
+router.get('/admin/providers/:providerKey/monitors',checkAuth, adminChecker, getProviderMonitors);
 router.get('/admin/providers/:providerKey/stats',checkAuth, adminChecker,  previewProviderStats);
 router.get('/admin/all',checkAuth, adminChecker,  getAllReviewsAdmin);
 router.post('/admin/create',checkAuth, adminChecker, hostingReviewUploadMiddleware, createReview);

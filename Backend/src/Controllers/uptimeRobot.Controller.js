@@ -151,7 +151,7 @@ const PRISMA_TO_INTERVAL = {
     "1h": "1h",
 };
 
-const MAX_MONITORS_PER_USER = 100
+const MAX_MONITORS_PER_USER = 2
 
 const toPrismaInterval = (val) => INTERVAL_TO_PRISMA[val] || "m5";
 const fromPrismaInterval = (val) => PRISMA_TO_INTERVAL[val] || val;
@@ -187,7 +187,7 @@ export const createMonitor = async (req, res) => {
     try {
         const { url, interval = "15m" } = req.body;
 
-        if(interval === "5m" || interval === "5m"){
+        if(interval === "1m" || interval === "1m"){
             return res.status(400).json({error:  "Coming soon !!"})
         }
 
@@ -279,7 +279,7 @@ export const updateMonitor = async (req, res) => {
         const { id } = req.params;
         const { url, interval, status } = req.body;
         
-         if(interval === "5m" || interval === "5m"){
+         if(interval === "1m" || interval === "1m"){
             return res.status(400).json({error:  "Coming soon !!"})
         }
 

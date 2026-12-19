@@ -1,0 +1,2 @@
+-- AlterTable
+ALTER TABLE "HostingReview" ADD COLUMN IF NOT EXISTS "selectedMonitorIds" INTEGER[] NOT NULL DEFAULT ARRAY[]::INTEGER[];
